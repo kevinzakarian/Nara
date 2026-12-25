@@ -1,4 +1,4 @@
-"""Default DNS preserves the original resolver and ordinary proxy routing."""
+"""System DNS preserves the router resolver and ordinary proxy routing."""
 import json
 import os
 from pathlib import Path
@@ -18,22 +18,27 @@ from subscription import build_config, parse_subscription
 class DefaultRoutingDNSTests(unittest.TestCase):
     def setUp(self):
         self.nodes, _ = parse_subscription('trojan://secret@203.0.113.8:443')
-    def test_default_ignores_profile_engine_and_disables_implicit_hijack(self):
-        provider = {'servers': [{'type': 'udp', 'tag': 'original', 'server': '9.9.9.9'}], 'final': 'original'}
-        for mode in ('default', '', None):
-            for dns in (None, provider):
-                config = build_config(self.nodes, dns_mode=mode, subscription_dns=dns)
-                self.assertEqual(config['inbounds'][0]['dns_mode'], 'disabled')
-                self.assertNotIn('dns', config)
-                self.assertEqual(any(rule.get('action') == 'hijack-dns' for rule in config['route']['rules']), False)
-                self.assertEqual(any(item.get('tag') == 'nava-dns-in' for item in config['inbounds']), False)
+    def test_system_dns_without_servers_disables_implicit_hijack(self):
+        for mode, dns in [('default', None), ('', None), (None, None), ('system', {'servers': []})]:
+            config = build_config(self.nodes, dns_mode=mode, subscription_dns=dns)
+            self.assertEqual(config['inbounds'][0]['dns_mode'], 'disabled')
+            self.assertNotIn('dns', config)
+            self.assertFalse(any(rule.get('action') == 'hijack-dns' for rule in config['route']['rules']))
+            self.assertFalse(any(item.get('tag') == 'nava-dns-in' for item in config['inbounds']))
 
-    def test_only_explicit_dns_override_precedes_ipv6_rules(self):
-        for mode in ('default', 'cloudflare', 'google', 'opendns', 'custom'):
+    def test_local_only_subscription_keeps_dnsmasq_on_system_dns(self):
+        dns = {'servers': [{'type': 'local', 'tag': 'router'}], 'final': 'router'}
+        config = build_config(self.nodes, subscription_dns=dns)
+        self.assertEqual(config['dns'], dns)
+        self.assertEqual(config['inbounds'][0]['dns_mode'], 'disabled')
+        self.assertFalse(any(item.get('tag') == 'nava-dns-in' for item in config['inbounds']))
+
+    def test_dns_listener_is_routed_before_ipv6_rules(self):
+        for mode in ('system', 'cloudflare', 'google', 'opendns', 'custom'):
             config = build_config(self.nodes, dns_mode=mode, custom_dns='9.9.9.9', ipv6=False)
             rules = config['route']['rules']
             self.assertFalse(any(rule.get('port') == [53, 853] for rule in rules))
-            if mode == 'default':
+            if mode == 'system':
                 self.assertFalse(any(rule.get('action') == 'hijack-dns' for rule in rules))
             else:
                 self.assertEqual(rules[0], {'port': 53, 'action': 'hijack-dns'})

@@ -1,4 +1,4 @@
-"""Default adds no DNS engine, upstream discovery or DNS routing exceptions."""
+"""System DNS falls back to the router's DNS for subscriptions without DNS."""
 import copy
 from pathlib import Path
 import sys
@@ -8,15 +8,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'luci-app-nava/root
 import manager as m
 from subscription import parse_subscription
 
-class NoDefaultDNSPathTests(unittest.TestCase):
-    def test_default_does_not_query_or_pin_a_dns_provider(self):
+class SystemDNSPathTests(unittest.TestCase):
+    def test_system_without_subscription_dns_does_not_select_a_provider(self):
         nodes, _ = parse_subscription('trojan://secret@example.com:443')
         nodes[0]['outbound']['domain_resolver'] = 'provider-local'
-        cache = {'nodes': nodes, 'dns': {'servers': [{'type': 'local', 'tag': 'provider-local'}]},
+        cache = {'nodes': nodes, 'dns': None,
                  'dns_context': {'error': 'Missing provider DNS dependency', 'domain_resolver': 'provider-local'}}
         before = copy.deepcopy(cache)
-        with patch.object(m, 'prepare_dns_bootstrap') as bootstrap, patch.object(m.socket, 'getaddrinfo') as lookup:
-            generated = m.connection_config(m.DEFAULTS, cache)
+        with patch.object(m, 'prepare_dns_bootstrap') as bootstrap, patch.object(m, 'getaddrinfo') as lookup:
+            generated = m.connection_config({**m.DEFAULTS, 'dns_mode': 'system'}, cache)
         bootstrap.assert_not_called(); lookup.assert_not_called()
         self.assertNotIn('dns', generated)
         self.assertNotIn('default_domain_resolver', generated['route'])

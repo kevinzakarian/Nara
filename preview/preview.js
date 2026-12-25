@@ -2,9 +2,9 @@
 (async function() {
   const base = '/luci-app-nava/htdocs/luci-static/resources/';
   const state = {
-    ok: true, app_version: '1.0.0-30', test_target: 'google', running: false, busy: false, core: {}, has_subscription: false,
+    ok: true, app_version: '1.0.0-35', test_target: 'google', running: false, busy: false, core: {}, has_subscription: false,
     routing: {available: {}},
-    settings: { routing: {enabled: false, ip_source: 'ir', domain_source: 'ir'}, selected: 'auto', ipv6: true, autostart: false, active_subscription: '', dns_mode: 'default', custom_dns: '', skin: localStorage.getItem('nara-preview-skin') === 'orange' ? 'orange' : 'default' },
+    settings: { routing: {enabled: false, ip_source: 'ir', domain_source: 'ir'}, selected: 'auto', ipv6: true, autostart: false, active_subscription: '', dns_mode: 'system', custom_dns: '', skin: localStorage.getItem('nara-preview-skin') === 'orange' ? 'orange' : 'default' },
     subscriptions: [], nodes: [], job: {}, warnings: []
   };
   let subscriptionCounter = 0;
@@ -39,7 +39,7 @@
       }
       if (action === 'connect' || action === 'save') {
         if (action === 'connect') state.settings.active_subscription = subscriptionId;
-        state.settings = { ...state.settings, selected, ipv6, autostart, dns_mode: dnsMode || 'default', custom_dns: customDns || '' };
+        state.settings = { ...state.settings, selected, ipv6, autostart, dns_mode: dnsMode || 'system', custom_dns: customDns || '' };
       }
       if (action === 'save_routing') state.settings.routing = {enabled: routingEnabled, ip_source: ipSource, domain_source: domainSource, direct_ips: directIps, direct_domains: directDomains, vpn_ips: vpnIps, vpn_domains: vpnDomains};
       if (action === 'update_routing') { state.routing.updated = Date.now()/1000; ['ir','cn','ru'].forEach(country => ['ip','domain'].forEach(kind => state.routing.available[country+'-'+kind] = true)); }

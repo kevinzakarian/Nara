@@ -5,7 +5,7 @@
   "selected": "auto",
   "ipv6": true,
   "autostart": false,
-  "dns_mode": "default",
+  "dns_mode": "system",
   "custom_dns": "",
   "skin": "default",
   "routing": {

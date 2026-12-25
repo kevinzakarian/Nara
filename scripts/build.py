@@ -8,7 +8,7 @@ import tarfile
 
 BASE = Path(__file__).resolve().parents[1]
 NAME = "luci-app-nava"
-VERSION = "1.0.0-30"
+VERSION = "1.0.0-35"
 DEPENDENCIES = "luci-base, rpcd, python3, curl, ca-bundle, kmod-tun, kmod-nft-tproxy, kmod-nft-queue, ip-full, firewall4, conntrack"
 
 
@@ -58,7 +58,7 @@ def build():
     postinst = b'''#!/bin/sh
 set -e
 [ -n "$IPKG_INSTROOT" ] && exit 0
-for file in /etc/nava/settings.json /usr/lib/nava/manager.py /usr/lib/nava/subscription.py /usr/lib/nava/dns_forwarding.py /usr/lib/nava/network_cleanup.py /usr/lib/nava/diagnostics.py /usr/lib/nava/routing.py /usr/libexec/rpcd/nava /www/luci-static/resources/nava/nava.css; do
+for file in /etc/nava/settings.json /usr/lib/nava/manager.py /usr/lib/nava/subscription.py /usr/lib/nava/dns_forwarding.py /usr/lib/nava/network_cleanup.py /usr/lib/nava/diagnostics.py /usr/lib/nava/routing.py /usr/lib/nava/resolver.py /usr/libexec/rpcd/nava /www/luci-static/resources/nava/nava.css; do
     if [ ! -f "$file" ]; then
         echo "Nava installation incomplete: missing $file" >&2
         exit 1

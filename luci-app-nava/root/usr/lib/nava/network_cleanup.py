@@ -38,6 +38,8 @@ def read_command(args):
 
 
 def core_pids(other=False):
+    from dns_forwarding import RUNTIME_CONFIG
+    own_configs = {os.fsencode(CONFIG), os.fsencode(RUN / RUNTIME_CONFIG)}
     pids = []
     for path in PROC.glob('[0-9]*/cmdline'):
         try:
@@ -45,7 +47,7 @@ def core_pids(other=False):
             executable = words[0].decode()
             if Path(executable).name != 'sing-box' or b'run' not in words:
                 continue
-            ours = executable == CORE and str(CONFIG).encode() in words
+            ours = executable == CORE and bool(own_configs.intersection(words))
             if ours != other:
                 pids.append(int(path.parent.name))
         except (OSError, ValueError, UnicodeError):
@@ -91,26 +93,91 @@ def tun_options():
 
 
 def begin_stop():
-    from manager import atomic_json
+    from manager import atomic_json, read_json
     table, rules = nft_resources(read_command(['nft', '-j', 'list', 'ruleset']))
-    atomic_json(RUN / 'network-stop.json', {'owned': table or bool(rules) or owns_include(), 'options': tun_options()})
+    owned = table or bool(rules) or owns_include()
+    previous = read_json(RUN / 'network-stop.json', {})
+    # A previous attempt can remove NFT rules successfully and then fail on
+    # policy routing or conntrack. A second stop must retain that ownership.
+    if not owned and isinstance(previous, dict) and previous.get('owned') is True:
+        return
+    atomic_json(RUN / 'network-stop.json', {'owned': owned, 'options': tun_options()})
+
+
+def inverted(rule):
+    # iproute2 JSON encodes flag presence as null, not a boolean value.
+    return 'not' in rule and rule['not'] is not False
+
+
+def nop(rule):
+    return ('nop' in rule and rule['nop'] is not False) or rule.get('action') == 'nop'
+
+
+def mark_number(value):
+    try:
+        return int(str(value), 0)
+    except (ValueError, TypeError):
+        return None
 
 
 def owns_rule(rule, options):
     """Exact rules emitted for this generated mark-mode TUN, not a range wipe."""
+    allowed = {'priority', 'src', 'dst', 'fwmark', 'fwmask', 'table', 'goto', 'not', 'nop', 'action', 'protocol', 'unresolved'}
+    if (set(rule) - allowed or rule.get('src', 'all') != 'all' or rule.get('dst', 'all') != 'all'
+            or rule.get('protocol') not in (None, 0, 'unspec', 'kernel')):
+        return False
     priority, table_id = options['priority'], options['table']
     if rule.get('priority') == priority + 2:
-        return rule.get('action') == 'nop' and 'fwmark' not in rule and 'table' not in rule
-    try:
-        mark = int(str(rule.get('fwmark', '')), 0)
-        input_mark, output_mark = (int(str(value), 0) for value in options['marks'][:2])
-    except ValueError:
+        return nop(rule) and not inverted(rule) and not {'fwmark', 'fwmask', 'table', 'goto'} & set(rule)
+    mark = mark_number(rule.get('fwmark'))
+    input_mark, output_mark = (mark_number(value) for value in options['marks'][:2])
+    if mark is None or mark_number(rule.get('fwmask', '0xffffffff')) != 0xffffffff or nop(rule):
         return False
     if rule.get('priority') == priority and rule.get('goto') == priority + 2:
-        return mark == output_mark
+        return mark == output_mark and not inverted(rule) and 'table' not in rule and rule.get('action') in (None, 'goto')
+    if 'goto' in rule or rule.get('action') not in (None, 'to_tbl', 'unicast'):
+        return False
     return str(rule.get('table')) == str(table_id) and (
-        (rule.get('priority') == priority + 1 and mark == input_mark) or
-        (rule.get('priority') == options['fallback'] and mark == output_mark and rule.get('not', False)))
+        (rule.get('priority') == priority + 1 and mark == input_mark and not inverted(rule)) or
+        (rule.get('priority') == options['fallback'] and mark == output_mark and inverted(rule)))
+
+
+def rule_delete_args(family, rule):
+    # Priority is not unique. Include the selectors and action so a different
+    # mark or routing table at the same priority cannot be removed instead.
+    args = ['ip', family, 'rule', 'delete', 'priority', str(rule['priority']), 'from', 'all', 'to', 'all']
+    if inverted(rule):
+        args += ['not']
+    if 'fwmark' in rule:
+        args += ['fwmark', '%s/0xffffffff' % rule['fwmark']]
+    if rule.get('table') is not None:
+        args += ['table', str(rule['table']), 'type', 'unicast']
+    elif 'goto' in rule:
+        args += ['goto', str(rule['goto'])]
+    elif nop(rule):
+        args += ['type', 'nop']
+    if rule.get('protocol') is not None:
+        args += ['protocol', str(rule['protocol'])]
+    return args
+
+
+def deletion_conflicts(rule, other):
+    """Guard selectors iproute2 cannot express as an explicit absence.
+
+    For example, omitting iif during deletion can still match an iif-specific
+    foreign rule. Linux also does not compare every flag/goto attribute when
+    finding the rule to delete, so reserved priorities alone are insufficient.
+    """
+    if rule.get('priority') != other.get('priority'):
+        return False
+    if 'fwmark' in rule and (mark_number(rule['fwmark']) != mark_number(other.get('fwmark'))
+                            or mark_number(other.get('fwmask', '0xffffffff')) != 0xffffffff):
+        return False
+    if 'table' in rule:
+        return str(rule['table']) == str(other.get('table')) and other.get('action') in (None, 'to_tbl', 'unicast') and not nop(other) and 'goto' not in other
+    if 'goto' in rule:
+        return 'goto' in other
+    return nop(rule) and nop(other)
 
 
 def delete_connections(filters):
@@ -134,15 +201,22 @@ def cleanup():
     table, rules = nft_resources(document)
     include = owns_include()
     previous = read_json(RUN / 'network-stop.json', {})
+    if not isinstance(previous, dict):
+        previous = {}
     owned = table or bool(rules) or include or previous.get('owned', False)
     options = previous.get('options', tun_options())
     if owned:
-        table_id, priority, fallback = options['table'], options['priority'], options['fallback']
-        if not all(isinstance(value, int) and value > 0 for value in (table_id, priority, fallback)) or table_id in {253, 254, 255}:
+        if not isinstance(options, dict):
             raise NavaError('Unexpected Nava route identifiers. Router routes were left intact.')
-        if not all(re.fullmatch(r'0x[0-9a-fA-F]{1,8}', str(mark)) for mark in options['marks']):
+        table_id, priority, fallback = (options.get(key) for key in ('table', 'priority', 'fallback'))
+        if not all(type(value) is int and 0 < value <= 0xfffffffd for value in (table_id, priority, fallback)) or table_id in {253, 254, 255}:
+            raise NavaError('Unexpected Nava route identifiers. Router routes were left intact.')
+        marks = options.get('marks')
+        if not isinstance(marks, list) or len(marks) != 3 or not all(re.fullmatch(r'0x[0-9a-fA-F]{1,8}', str(mark)) and mark_number(mark) for mark in marks):
             raise NavaError('Unexpected Nava connection mark. Connection state was left intact.')
-    if table or include:
+    # A stale NARA fw4 include is not proof that today's shared table belongs
+    # to NARA. Only a reference inside the table itself authorizes deletion.
+    if table:
         present = any(item.get('table', {}).get('family') == 'inet' and item.get('table', {}).get('name') == 'sing-box' for item in document.get('nftables', []))
         if present and call(['nft', 'delete', 'table', 'inet', 'sing-box']).returncode:
             raise NavaError('Could not remove the remaining Nava redirect table.')
@@ -155,14 +229,14 @@ def cleanup():
         links = read_command(['ip', '-j', 'link', 'show'])
         tunnel_present = any(link.get('ifname') == INTERFACE for link in links)
         for family in ('-4', '-6'):
-            for rule in read_command(['ip', '-j', family, 'rule', 'show']):
-                pref = rule.get('priority', -1)
-                if owns_rule(rule, options):
-                    args = ['ip', family, 'rule', 'delete', 'priority', str(pref)]
-                    if rule.get('table') is not None:
-                        args += ['table', str(rule['table'])]
-                    if call(args).returncode:
-                        raise NavaError('Could not remove a remaining Nava routing rule.')
+            family_rules = read_command(['ip', '-j', family, 'rule', 'show'])
+            ours = [rule for rule in family_rules if owns_rule(rule, options)]
+            foreign = [rule for rule in family_rules if not owns_rule(rule, options)]
+            if any(deletion_conflicts(rule, other) for rule in ours for other in foreign):
+                raise NavaError('A router policy rule conflicts with Nava cleanup. Ambiguous routing rules were left intact.')
+            for rule in ours:
+                if call(rule_delete_args(family, rule)).returncode:
+                    raise NavaError('Could not remove a remaining Nava routing rule.')
             # Never flush main/default or another interface's routes.
             # A nonpersistent TUN disappears with its process; its interface
             # routes disappear too. ip rejects a dev filter for a gone link.

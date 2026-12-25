@@ -15,7 +15,7 @@ from subscription import NavaError, build_config, parse_subscription
 class RevisionTests(unittest.TestCase):
     def test_custom_provider_ip_matches_the_working_preset(self):
         nodes, _ = parse_subscription('trojan://secret@proxy.example:443')
-        for mode, ip in [('cloudflare', '1.1.1.1'), ('google', '8.8.8.8'), ('opendns', '208.67.222.222')]:
+        for mode, ip in [('cloudflare', '1.1.1.1'), ('google', '8.8.8.8'), ('opendns', '208.67.220.220')]:
             preset = build_config(nodes, dns_mode=mode)
             custom = build_config(nodes, dns_mode='custom', custom_dns=ip)
             custom['dns']['final'] = 'remote-dns'

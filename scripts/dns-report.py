@@ -56,7 +56,7 @@ def report(version, settings, cache, runtime, forwarding, core_version=None):
             'subscription_dns': dns_summary(cache.get('dns'), outbounds),
             'runtime_dns': dns_summary(runtime.get('dns'), outbounds),
             'runtime_dns_defined': 'dns' in runtime,
-            'default_dns_unconfigured': settings.get('dns_mode') == 'default' and 'dns' not in runtime and 'default_domain_resolver' not in runtime.get('route', {}),
+            'default_dns_unconfigured': settings.get('dns_mode') in ('default', 'system') and 'dns' not in runtime and 'default_domain_resolver' not in runtime.get('route', {}),
             'dns_config_matches_subscription': cache.get('dns') == runtime.get('dns'),
             'dns_rules_match_subscription': (cache.get('dns') or {}).get('rules', []) == (runtime.get('dns') or {}).get('rules', []),
             'tun_dns_mode': tun.get('dns_mode', '<core default>'),

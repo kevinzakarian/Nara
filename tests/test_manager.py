@@ -289,21 +289,28 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(m.status()['job']['state'], 'error')
 
     def test_invalid_config_does_not_stop_service(self):
-        nodes, _ = parse_subscription('trojan://secret@example.com:443')
+        nodes, _ = parse_subscription('trojan://secret@203.0.113.8:443')
         m.atomic_json(m.DATA / 'config.json', {'old': True})
-        with patch.object(m, 'running', return_value=True), patch.object(m, 'check_config', side_effect=NavaError('Invalid')), patch.object(m, 'service') as service:
-            with self.assertRaises(NavaError):
+        with patch.object(m, 'running', return_value=True), \
+                patch.object(m, 'check_config', side_effect=NavaError('Invalid')) as check, \
+                patch.object(m, 'service') as service:
+            with self.assertRaisesRegex(NavaError, '^Invalid$'):
                 m.activate(m.DEFAULTS, {'nodes': nodes})
+            check.assert_called_once()
             service.assert_not_called()
         self.assertEqual(m.read_json(m.DATA / 'config.json'), {'old': True})
 
     def test_start_failure_restores_previous_config_and_service(self):
-        nodes, _ = parse_subscription('trojan://secret@example.com:443')
+        nodes, _ = parse_subscription('trojan://secret@203.0.113.8:443')
         m.atomic_json(m.DATA / 'config.json', {'old': True})
-        with patch.object(m, 'running', return_value=True), patch.object(m, 'check_config'), patch.object(m, 'wait_running', side_effect=NavaError('Failed')), patch.object(m, 'service') as service:
-            with self.assertRaises(NavaError):
+        with patch.object(m, 'running', return_value=True), patch.object(m, 'check_config'), \
+                patch.object(m, 'wait_running', side_effect=[NavaError('Failed'), None]) as wait_running, \
+                patch.object(m, 'probe', return_value=True) as probe, patch.object(m, 'service') as service:
+            with self.assertRaisesRegex(NavaError, 'Failed.*restored and verified'):
                 m.activate(m.DEFAULTS, {'nodes': nodes})
-            self.assertEqual([x.args[0] for x in service.call_args_list], ['stop', 'start', 'stop', 'start'])
+        self.assertEqual(wait_running.call_count, 2)
+        probe.assert_called_once_with()
+        self.assertEqual([x.args[0] for x in service.call_args_list], ['stop', 'start', 'stop', 'start'])
         self.assertEqual(m.read_json(m.DATA / 'config.json'), {'old': True})
         self.assertFalse((m.DATA / 'settings.json').exists())
 
@@ -347,10 +354,20 @@ class ManagerTests(unittest.TestCase):
         m.CORE.write_bytes(b'old')
         def version(binary=None):
             return '1.14.3' if binary is not None else '1.14.2'
-        with patch.object(m, 'download', side_effect=self.fake_release_download()), patch.object(m, 'architecture', return_value='amd64'), patch.object(m, 'core_version', side_effect=version), patch.object(m, 'running', return_value=True), patch.object(m, 'wait_running', side_effect=NavaError('Failed')), patch.object(m, 'service') as service:
-            with self.assertRaises(NavaError):
+        def verify_restored_core():
+            self.assertEqual(m.CORE.read_bytes(), b'old')
+            return True
+
+        with patch.object(m, 'download', side_effect=self.fake_release_download()), \
+                patch.object(m, 'architecture', return_value='amd64'), \
+                patch.object(m, 'core_version', side_effect=version), patch.object(m, 'running', return_value=True), \
+                patch.object(m, 'wait_running', side_effect=[NavaError('Failed'), None]) as wait_running, \
+                patch.object(m, 'probe', side_effect=verify_restored_core) as probe, patch.object(m, 'service') as service:
+            with self.assertRaisesRegex(NavaError, 'Failed.*restored and verified'):
                 m.update_core()
             self.assertEqual([x.args[0] for x in service.call_args_list], ['stop', 'start', 'stop', 'start'])
+        self.assertEqual(wait_running.call_count, 2)
+        probe.assert_called_once_with()
         self.assertEqual(m.CORE.read_bytes(), b'old')
         self.assertFalse(m.CORE.with_name('sing-box.new').exists())
 

@@ -133,23 +133,26 @@ class SubscriptionTests(unittest.TestCase):
         self.assertTrue(config['inbounds'][0]['auto_redirect'])
         self.assertEqual(config['dns']['servers'][1]['detour'], 'proxy')
 
-    def test_json_subscription_dns_is_ignored_in_default(self):
+    def test_system_dns_uses_subscription_https_path(self):
         native = {'type': 'trojan', 'tag': 'Node', 'server': 'example.com', 'server_port': 443, 'password': 'secret',
                   'tls': {'enabled': True, 'server_name': 'example.com'}}
         content = json.dumps({'dns': {'servers': [{'type': 'https', 'tag': 'provider-dns', 'server': '9.9.9.9',
-                  'path': '/dns-query', 'tls': {'enabled': True, 'server_name': 'dns.quad9.net'}, 'detour': 'provider-proxy'}],
+                  'path': '/dns-query', 'tls': {'enabled': True, 'server_name': 'dns.quad9.net'}, 'detour': 'proxy'}],
                   'final': 'provider-dns'}, 'outbounds': [native]})
         nodes, warnings, subscription_dns = parse_subscription_bundle(content)
         self.assertEqual(warnings, [])
-        config = build_config(nodes, dns_mode='default', subscription_dns=subscription_dns)
-        self.assertNotIn('dns', config)
+        config = build_config(nodes, dns_mode='system', subscription_dns=subscription_dns)
+        self.assertEqual(config['dns'], subscription_dns)
+        self.assertEqual(config['dns']['servers'][0]['path'], '/dns-query')
         self.assertNotIn('default_domain_resolver', config['route'])
-        self.assertNotIn({'port': 53, 'action': 'hijack-dns'}, config['route']['rules'])
+        self.assertIn({'port': 53, 'action': 'hijack-dns'}, config['route']['rules'])
 
     def test_dns_presets_and_custom(self):
         nodes, _ = parse_subscription(LINKS[0])
         self.assertEqual(build_config(nodes, dns_mode='google')['dns']['servers'][1]['server'], '8.8.8.8')
-        self.assertEqual(build_config(nodes, dns_mode='opendns')['dns']['servers'][1]['server'], '208.67.222.222')
+        opendns = build_config(nodes, dns_mode='opendns')['dns']['servers']
+        self.assertEqual([server['server'] for server in opendns], ['208.67.220.220', '208.67.220.220'])
+        self.assertEqual(opendns[1]['tls']['server_name'], 'doh.opendns.com')
         custom = build_config(nodes, dns_mode='custom', custom_dns='9.9.9.9, dns.quad9.net')
         self.assertEqual(custom['dns']['final'], 'custom-dns-1')
         self.assertEqual(custom['dns']['servers'][0]['tag'], 'bootstrap')
@@ -158,7 +161,7 @@ class SubscriptionTests(unittest.TestCase):
         with self.assertRaises(NavaError):
             build_config(nodes, dns_mode='custom', custom_dns='not a dns')
 
-    def test_default_does_not_add_dns_or_force_a_resolver(self):
+    def test_default_for_uri_without_dns_uses_system_resolver(self):
         nodes, _ = parse_subscription(LINKS[0])
         config = build_config(nodes)
         self.assertNotIn('dns', config)
@@ -177,15 +180,16 @@ class SubscriptionTests(unittest.TestCase):
                 'outbounds': [{'type': 'trojan', 'tag': 'Provider node', 'server': 'example.com', 'server_port': 443, 'password': 'secret'},
                               {'type': 'selector', 'tag': 'Provider group', 'outbounds': ['Provider node'], 'default': 'Provider node'}]}
 
-    def test_default_ignores_dns_rules_strategy_and_dependencies(self):
+    def test_default_preserves_dns_rules_strategy_and_dependencies(self):
         source = self.dns_subscription()
         nodes, warnings, dns, context = parse_subscription_bundle(json.dumps(source), include_context=True)
         config = build_config(nodes, ipv6=False, subscription_dns=dns, subscription_context=context)
         self.assertEqual(warnings, [])
-        self.assertNotIn('dns', config)
-        self.assertNotIn('default_domain_resolver', config['route'])
-        self.assertNotIn({'port': 53, 'action': 'hijack-dns'}, config['route']['rules'])
-        self.assertFalse({'Provider group', 'Provider node'} & {o['tag'] for o in config['outbounds']})
+        self.assertEqual(config['dns'], source['dns'])
+        self.assertIsNot(config['dns']['servers'], dns['servers'])
+        self.assertEqual(config['route']['default_domain_resolver'], 'provider-local')
+        self.assertIn({'port': 53, 'action': 'hijack-dns'}, config['route']['rules'])
+        self.assertTrue({'Provider group', 'Provider node'} <= {o['tag'] for o in config['outbounds']})
         self.assertEqual(dns, source['dns'])
 
     def test_custom_replaces_subscription_dns_without_hidden_cloudflare(self):
@@ -216,18 +220,19 @@ class SubscriptionTests(unittest.TestCase):
         with self.assertRaisesRegex(NavaError, 'external files'):
             parse_subscription_bundle(json.dumps(source))
 
-    def test_default_ignores_unresolved_dns_dependency(self):
+    def test_default_reports_unresolved_dns_dependency_and_overrides_can_connect(self):
         source = self.dns_subscription()
         source['dns']['servers'][1]['detour'] = 'Missing group'
         nodes, _, dns, context = parse_subscription_bundle(json.dumps(source), include_context=True)
-        self.assertNotIn('dns', build_config(nodes, subscription_dns=dns, subscription_context=context))
+        with self.assertRaisesRegex(NavaError, 'unresolved outbound dependency'):
+            build_config(nodes, subscription_dns=dns, subscription_context=context)
         self.assertEqual(build_config(nodes, dns_mode='google', subscription_dns=dns, subscription_context=context)['dns']['final'], 'remote-dns')
 
     @unittest.skipUnless(os.environ.get('SING_BOX_TEST_BINARY'), 'Set SING_BOX_TEST_BINARY for core DNS validation')
     def test_dns_modes_with_official_core(self):
         source = self.dns_subscription()
         nodes, _, dns, context = parse_subscription_bundle(json.dumps(source), include_context=True)
-        scenarios = [('default', '', dns, context), ('default', '', None, None), ('cloudflare', '', dns, context),
+        scenarios = [('default', '', dns, context), ('default', '', None, None), ('system', '', dns, context), ('cloudflare', '', dns, context),
                      ('google', '', dns, context), ('opendns', '', dns, context), ('custom', '9.9.9.9', dns, context), ('custom', '94.140.14.14', dns, context), ('custom', '203.0.113.53', dns, context),
                      ('custom', '9.9.9.9, 8.8.8.8', dns, context), ('custom', 'https://dns.quad9.net/dns-query', dns, context),
                      ('custom', 'tls://dns.quad9.net:853', dns, context), ('custom', '2001:4860:4860::8888', dns, context)]

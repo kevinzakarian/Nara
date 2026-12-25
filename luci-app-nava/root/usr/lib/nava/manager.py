@@ -16,23 +16,25 @@ import sys
 import tarfile
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from subscription import NavaError, MAX_BYTES, build_config, parse_subscription_bundle
+from subscription import DNS_MODES, SYSTEM_BOOTSTRAP_DNS_MODES, NavaError, MAX_BYTES, build_config, parse_subscription_bundle
+from subscription import dns_source_rules
+from resolver import bootstrap_lookup, bootstrap_servers, getaddrinfo
 
 DATA = Path("/etc/nava")
 RUN = Path("/var/run/nava")
 CORE = Path("/usr/lib/nava/core/sing-box")
 SERVICE = "/etc/init.d/nava"
 RELEASE_API = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-APP_VERSION = "1.0.0-30"
+APP_VERSION = "1.0.0-35"
 TEST_URL = "https://www.gstatic.com/generate_204"
 DEFAULTS = {"subscription_url": "", "subscriptions": [], "active_subscription": "", "selected": "auto",
-            "ipv6": True, "autostart": False, "dns_mode": "default", "custom_dns": "",
+            "ipv6": True, "autostart": False, "dns_mode": "system", "custom_dns": "",
             "skin": "default", "routing": {"enabled": False, "ip_source": "ir", "domain_source": "ir", **{key: "" for key in routing.CUSTOM_FIELDS}}}
 METHODS = {"status": {}, "subscription": {"subscription_id": ""}, "action": {"action": "", "subscription_url": "", "subscription_id": "",
                                       "subscription_name": "", "selected": "", "ipv6": True, "autostart": True,
-                                      "dns_mode": "default", "custom_dns": "", "test_target": "google",
+                                      "dns_mode": "system", "custom_dns": "", "test_target": "google",
                                       "skin": "default", "routing_enabled": False, "ip_source": "ir", "domain_source": "ir", **{key: "" for key in routing.CUSTOM_FIELDS}}}
 ACTIONS = {"connect", "disconnect", "refresh", "update", "probe", "save", "select_subscription", "delete_subscription",
            "add_subscription", "edit_subscription", "update_subscription", "test_subscriptions",
@@ -46,18 +48,41 @@ def read_json(path, default=None):
         return default
 
 
-def atomic_json(path, data):
+def atomic_bytes(path, data):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temp = tempfile.mkstemp(prefix=".nava-", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w") as out:
-            json.dump(data, out, ensure_ascii=False, separators=(",", ":"))
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
             out.flush()
             os.fsync(out.fileno())
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
             os.unlink(temp)
+
+
+def atomic_json(path, data):
+    atomic_bytes(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def file_snapshot(paths):
+    return {path: path.read_bytes() if path.exists() else None for path in paths}
+
+
+def restore_files(snapshot):
+    # Attempt every file even when one restore fails (for example, full flash).
+    errors = []
+    for path, previous in snapshot.items():
+        try:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            elif not path.exists() or path.read_bytes() != previous:
+                atomic_bytes(path, previous)
+        except OSError:
+            errors.append(path.name)
+    if errors:
+        raise NavaError("Could not restore saved files. Check free storage and retry Disconnect.")
 
 
 def ip_command(args):
@@ -151,8 +176,9 @@ def settings():
     value["subscriptions"] = subscriptions
     value["active_subscription"] = active
     value["subscription_url"] = active_url
-    if value.get("dns_mode") not in {"default", "cloudflare", "google", "opendns", "custom"}:
-        value["dns_mode"] = "default"
+    mode = value.get("dns_mode")
+    if not isinstance(mode, str) or mode == "default" or mode not in DNS_MODES:
+        value["dns_mode"] = "system"
     if not isinstance(value.get("custom_dns"), str):
         value["custom_dns"] = ""
     if not isinstance(value.get("skin"), str) or value["skin"] not in {"default", "orange"}:
@@ -164,7 +190,7 @@ def settings():
 def validate_settings(params):
     value = settings()
     action = params.get("action", "")
-    if action == "update_routing":
+    if action in {"update_routing", "disconnect", "update", "probe"}:
         return value
     if action == "save_routing":
         enabled = params.get("routing_enabled")
@@ -186,13 +212,15 @@ def validate_settings(params):
     if action == "test_subscriptions":
         from diagnostics import TARGETS
         target = params.get("test_target", "google")
-        if target not in TARGETS:
+        if not isinstance(target, str) or target not in TARGETS:
             raise NavaError("Invalid URL Test target.")
         return {**value, "test_target": target}
     url = params.get("subscription_url", "")
     if not isinstance(url, str):
         raise NavaError("Subscription URL must be text.")
     url = url.strip()
+    if url:
+        url = subscription_url(url)
     requested_subscription_id = params.get("subscription_id", value["active_subscription"])
     if not isinstance(requested_subscription_id, str):
         raise NavaError("Invalid subscription selection.")
@@ -262,13 +290,33 @@ def validate_settings(params):
     if not isinstance(selected, str) or not re.fullmatch(r"auto|node-[a-f0-9]{16}", selected):
         raise NavaError("Invalid server selection.")
     value["selected"] = selected
-    mode = params.get("dns_mode", value.get("dns_mode", "default"))
-    if mode not in {"default", "cloudflare", "google", "opendns", "custom"}:
+    mode = params.get("dns_mode", value["dns_mode"])
+    if not isinstance(mode, str) or mode not in DNS_MODES:
         raise NavaError("Invalid DNS selection.")
     custom_dns = params.get("custom_dns", value.get("custom_dns", ""))
     if not isinstance(custom_dns, str) or len(custom_dns) > 2048:
         raise NavaError("Invalid custom DNS value.")
-    value["dns_mode"], value["custom_dns"] = mode, custom_dns.strip()
+    value["dns_mode"] = "system" if mode == "default" else mode
+    value["custom_dns"] = custom_dns.strip()
+    return value
+
+
+def subscription_url(value):
+    """Unwrap app import links; store and download only the validated HTTP URL."""
+    try:
+        if len(value) > 16384 or re.search(r"[\x00-\x1f\x7f]", value):
+            raise ValueError()
+        parsed = urlsplit(value)
+        if parsed.scheme == "sing-box":
+            if parsed.netloc != "import-remote-profile" or parsed.path not in {"", "/"}:
+                raise ValueError()
+            query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True, max_num_fields=8)
+            if set(query) != {"url"} or len(query["url"]) != 1:
+                raise ValueError()
+            value = query["url"][0]
+    except ValueError:
+        raise NavaError("Invalid Sing-box remote profile link. Paste its HTTP/HTTPS subscription URL or a valid Sing-box import link.") from None
+    validate_url(value)
     return value
 
 
@@ -286,8 +334,9 @@ def validate_url(url):
 
 def download(url, destination, limit=MAX_BYTES, core=False, label=None):
     validate_url(url)
-    args = ["curl", "-q", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
-            "--proto", "=http,https", "--proto-redir", "=http,https", "--connect-timeout", "20", "--max-time", "240" if core else "60",
+    redirect_protocols = "=https" if urlsplit(url).scheme == "https" else "=http,https"
+    args = ["curl", "-q", "--globoff", "--fail", "--silent", "--show-error", "--location", "--max-redirs", "5",
+            "--proto", "=http,https", "--proto-redir", redirect_protocols, "--connect-timeout", "20", "--max-time", "240" if core else "60",
             "--max-filesize", str(limit), "--noproxy", "*", "--user-agent", "Nava/1.0 sing-box",
             "--output", str(destination), "--config", "-"]
     if core:
@@ -422,7 +471,7 @@ def wait_running():
             time.sleep(2)
             if running():
                 return
-    raise NavaError("The core could not start. The previous working configuration has been restored.")
+    raise NavaError("The core could not start.")
 
 
 def check_config(binary, path):
@@ -480,28 +529,38 @@ def update_core():
                 check_config(candidate, config)
             was_running = running()
             had_core = CORE.exists()
-            if was_running:
-                (RUN / "health.json").unlink(missing_ok=True)
-                service("stop")
-            if had_core:
-                os.replace(CORE, backup)
+            backed_up = False
+            metadata = file_snapshot([DATA / "core.json"])
+            def restore_core():
+                try:
+                    if backed_up:
+                        os.replace(backup, CORE)
+                    elif not had_core:
+                        CORE.unlink(missing_ok=True)
+                finally:
+                    restore_files(metadata)
             try:
+                if was_running:
+                    (RUN / "health.json").unlink(missing_ok=True)
+                    service("stop")
+                if had_core:
+                    os.replace(CORE, backup)
+                    backed_up = True
                 os.replace(candidate, CORE)
                 if was_running:
                     service("start")
                     wait_running()
                     wait_dns()
-            except Exception:
+                    if not probe():
+                        raise NavaError("Internet verification failed after updating the core.")
+                atomic_json(DATA / "core.json", {"version": version, "checked": int(time.time()), "sha256": asset["digest"]})
+            except Exception as error:
                 if was_running:
-                    service("stop")
-                if had_core:
-                    os.replace(backup, CORE)
+                    recovered = recover_connection(restore_core, was_running)
+                    raise transaction_error(error, was_running, recovered) from None
                 else:
-                    CORE.unlink(missing_ok=True)
-                if was_running:
-                    service("start")
-                raise
-            atomic_json(DATA / "core.json", {"version": version, "checked": int(time.time()), "sha256": asset["digest"]})
+                    restore_core()
+                    raise NavaError("Core update failed. The previous core has been kept; check free storage.") from None
             return version
         finally:
             candidate.unlink(missing_ok=True)
@@ -551,7 +610,7 @@ def prepare_dns_bootstrap(config):
         except ValueError:
             pass
         try:
-            addresses = socket.getaddrinfo(host, server.get("server_port", 53), type=socket.SOCK_DGRAM)
+            addresses = getaddrinfo(host, server.get("server_port", 53), type=socket.SOCK_DGRAM)
             server["server"] = addresses[0][4][0]
         except OSError:
             raise NavaError("Cannot resolve the custom DNS hostname. Enter a DNS IP address and reconnect.") from None
@@ -571,7 +630,7 @@ def wait_dns(config=None):
         if state.get("state") == "error":
             raise NavaError(state.get("message") or "DNS forwarding failed.")
         time.sleep(1)
-    raise NavaError("DNS forwarding did not start. The previous connection has been restored.")
+    raise NavaError("DNS forwarding did not start.")
 
 
 def subscription_details(params):
@@ -590,16 +649,84 @@ def subscription_tests(item, cache):
     return result
 
 
-def prepare_proxy_endpoints(generated, selected="auto", ipv6=True):
-    """Resolve only VPN endpoints before retiring the working DNS path.
+def endpoint_addresses(hosts, ipv6, generated, was_running):
+    family = socket.AF_UNSPEC if ipv6 else socket.AF_INET
+    deadline = time.monotonic() + 10
+    active = read_json(DATA / "config.json", {}) if was_running else {}
+    fake_ranges = []
+    for server in active.get("dns", {}).get("servers", []):
+        if server.get("type") == "fakeip":
+            for key, default in (("inet4_range", "198.18.0.0/15"), ("inet6_range", "fc00::/18")):
+                try:
+                    fake_ranges.append(ipaddress.ip_network(server.get(key) or default, strict=False))
+                except ValueError:
+                    continue
 
-    Keep Default free of a DNS engine. Numeric runtime endpoints let the
-    tunnel start without asking the not-yet-connected tunnel for its own IP.
-    Subscription data is unchanged; reconnect resolves the hostnames again.
-    """
+    def system_address(item):
+        host, port = item
+        timeout = min(5, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
+        try:
+            records = getaddrinfo(host, port, family=family, type=socket.SOCK_STREAM, timeout=timeout)
+            addresses = [ipaddress.ip_address(row[4][0]) for row in records if row[0] == socket.AF_INET
+                         or (ipv6 and row[0] == socket.AF_INET6)]
+            usable = [address for address in addresses if not any(address in network for network in fake_ranges)]
+            return str(min(usable, key=lambda address: address.version)) if usable else None
+        except (OSError, ValueError):
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = dict(zip(hosts, pool.map(system_address, hosts.items())))
+    missing = [host for host, address in answers.items() if not address]
+    servers = bootstrap_servers(generated.get("dns"), generated.get("route", {}).get("default_domain_resolver"))
+    if not missing or not servers:
+        return answers
+
+    interface, mark = None, None
+    if was_running:
+        from diagnostics import wan_interface
+        try:
+            interface = wan_interface()
+            tun = next(item for item in active["inbounds"] if item.get("interface_name") == "nava0")
+            mark = int(str(tun["auto_redirect_output_mark"]), 0)
+        except (NavaError, KeyError, ValueError, StopIteration):
+            return answers
+
+    deadline = time.monotonic() + 8
+    def profile_address(host):
+        timeout = min(4, deadline - time.monotonic())
+        if timeout <= 0:
+            return None
+        try:
+            return bootstrap_lookup(host, servers, ipv6=ipv6, interface=interface, mark=mark, timeout=timeout)
+        except (OSError, ValueError):
+            return None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers.update(zip(missing, pool.map(profile_address, missing)))
+    return answers
+
+
+def pin_endpoint(outbound, host, address):
+    outbound["server"] = address
+    tls = outbound.get("tls", {})
+    if tls.get("enabled") and not tls.get("server_name"):
+        tls["server_name"] = host
+    transport = outbound.get("transport", {})
+    if transport.get("type") == "ws":
+        headers = transport.setdefault("headers", {})
+        if not any(key.lower() == "host" for key in headers):
+            headers["Host"] = host
+    elif transport.get("type") in {"http", "httpupgrade"} and not transport.get("host"):
+        transport["host"] = [host] if transport["type"] == "http" else host
+
+
+def prepare_proxy_endpoints(generated, selected="auto", ipv6=True, was_running=False):
+    """Pin VPN endpoints during preparation while preserving the runtime DNS policy."""
     automatic = next(item for item in generated["outbounds"] if item["tag"] == "auto")
     required = set(automatic["outbounds"]) if selected == "auto" else {selected}
-    answers, failed = {}, set()
+    hostname_outbounds, hosts = [], {}
     for outbound in generated["outbounds"]:
         if outbound.get("tag") not in required:
             continue
@@ -608,35 +735,18 @@ def prepare_proxy_endpoints(generated, selected="auto", ipv6=True):
             ipaddress.ip_address(host)
             continue
         except ValueError:
-            pass
-        if host not in answers:
-            try:
-                records = socket.getaddrinfo(host, outbound.get("server_port", 443),
-                                             family=socket.AF_UNSPEC if ipv6 else socket.AF_INET,
-                                             type=socket.SOCK_STREAM)
-                addresses = [row[4][0] for row in records if row[0] in (socket.AF_INET, socket.AF_INET6)
-                             and (ipv6 or row[0] == socket.AF_INET)]
-                addresses.sort(key=lambda address: ipaddress.ip_address(address).version)
-                answers[host] = addresses[0] if addresses else None
-            except (OSError, ValueError):
-                answers[host] = None
-        address = answers[host]
-        if not address:
+            hosts.setdefault(host, outbound.get("server_port", 443))
+            hostname_outbounds.append((outbound, host))
+    answers = endpoint_addresses(hosts, ipv6, generated, was_running) if hosts else {}
+    failed = set()
+    for outbound, host in hostname_outbounds:
+        if answers[host]:
+            pin_endpoint(outbound, host, answers[host])
+        else:
             failed.add(outbound["tag"])
-            continue
-        outbound["server"] = address
-        tls = outbound.get("tls", {})
-        if tls.get("enabled") and not tls.get("server_name"):
-            tls["server_name"] = host
-        transport = outbound.get("transport", {})
-        if transport.get("type") == "ws":
-            headers = transport.setdefault("headers", {})
-            if not any(key.lower() == "host" for key in headers):
-                headers["Host"] = host
-        elif transport.get("type") in {"http", "httpupgrade"} and not transport.get("host"):
-            transport["host"] = [host] if transport["type"] == "http" else host
     if failed == required or selected in failed:
-        raise NavaError("Could not resolve the VPN server before reconnecting. The previous connection has been kept.")
+        recovery = "The previous connection has been kept." if was_running else "NARA is still disconnected."
+        raise NavaError("Could not resolve the VPN server before reconnecting. " + recovery)
     if failed:
         # One expired hostname must not block Automatic from using healthy
         # servers, nor become its initial DNS-dependent fallback. Exclusions
@@ -649,33 +759,86 @@ def prepare_proxy_endpoints(generated, selected="auto", ipv6=True):
 
 
 def connection_config(config, cache):
-    generated = build_config(cache["nodes"], config["selected"], config["ipv6"], config.get("dns_mode", "default"),
+    dns_mode = config.get("dns_mode", "system")
+    generated = build_config(cache["nodes"], config["selected"], config["ipv6"], dns_mode,
                              config.get("custom_dns", ""), cache.get("dns"), cache.get("dns_context"))
-    if config.get("dns_mode", "default") != "default":
+    if dns_mode not in SYSTEM_BOOTSTRAP_DNS_MODES:
         generated = prepare_dns_bootstrap(generated)
     return routing.apply(generated, config, read_json(DATA / "routing-state.json", {}), DATA)
+
+
+def recover_connection(restore, was_running, previous_settings=None):
+    """Restore independently of cleanup errors; never claim an untested recovery."""
+    recovered = False
+    for _ in range(2):
+        try:
+            service("stop")
+            recovered = True
+            break
+        except Exception:
+            # Cleanup keeps its ownership journal until complete, so retrying
+            # is safe even if procd already retired the core on the first stop.
+            pass
+    try:
+        restore()
+    except Exception:
+        recovered = False
+    if previous_settings is not None:
+        try:
+            apply_autostart(previous_settings)
+        except Exception:
+            recovered = False
+    (RUN / "health.json").unlink(missing_ok=True)
+    if recovered and was_running:
+        try:
+            service("start")
+            wait_running()
+            wait_dns(previous_settings)
+            recovered = probe()
+        except Exception:
+            recovered = False
+    if not recovered:
+        # A failed restart must not leave a partial tunnel blocking direct WAN.
+        try:
+            service("stop")
+        except Exception:
+            pass
+        (RUN / "health.json").unlink(missing_ok=True)
+    return recovered
+
+
+def transaction_error(error, was_running, recovered):
+    reason = str(error) if isinstance(error, NavaError) else "Could not apply the change. Check free storage and installed dependencies."
+    if recovered:
+        suffix = (" The previous connection has been restored and verified." if was_running else
+                  " NARA was disconnected to restore direct Internet access.")
+    else:
+        suffix = " Automatic recovery could not be verified. Use Disconnect and check router service status."
+    return NavaError(reason + suffix)
 
 
 def activate(config, cache):
     candidate = DATA / "config.new.json"
     current = DATA / "config.json"
-    old = current.read_bytes() if current.exists() else None
+    snapshot = file_snapshot([current, DATA / "settings.json", DATA / "subscription.json"])
     was_running = running()
-    old_health = read_json(RUN / "health.json", {})
+    previous_settings = settings()
+    autostart_attempted = False
     effective = config
+    pin_endpoints = config.get("dns_mode", "system") in SYSTEM_BOOTSTRAP_DNS_MODES
     try:
         generated = connection_config(config, cache)
-        if config.get("dns_mode", "default") == "default":
+        if pin_endpoints:
             job_update("endpoints", "Preparing VPN server addresses before reconnecting…")
-            generated = prepare_proxy_endpoints(generated, config["selected"], config["ipv6"])
+            generated = prepare_proxy_endpoints(generated, config["selected"], config["ipv6"], was_running)
         prepared_outbounds = generated["outbounds"]
         atomic_json(candidate, generated)
         job_update("validate", "Validating the connection settings…")
         check_config(CORE, candidate)
-        (RUN / "health.json").unlink(missing_ok=True)
-        service("stop")
-        os.replace(candidate, current)
         try:
+            (RUN / "health.json").unlink(missing_ok=True)
+            service("stop")
+            os.replace(candidate, current)
             job_update("start", "Starting the tunnel…")
             service("start")
             wait_running()
@@ -691,7 +854,7 @@ def activate(config, cache):
                 effective = {**config, "ipv6": False}
                 job_update("ipv4", "IPv6 tunnel is unavailable. Retrying with IPv4…")
                 generated = connection_config(effective, cache)
-                if effective.get("dns_mode", "default") == "default":
+                if pin_endpoints:
                     generated["outbounds"] = prepared_outbounds
                 atomic_json(candidate, generated)
                 check_config(CORE, candidate)
@@ -707,23 +870,15 @@ def activate(config, cache):
                     reason = "The proxy responds, but Internet access through the router tunnel failed."
                 else:
                     reason = "Internet verification failed. Check the selected server and DNS."
-                raise NavaError(reason + (" The previous connection has been restored." if was_running else
-                                         " NARA was disconnected to restore direct Internet access."))
-        except Exception:
-            service("stop")
-            if old is None:
-                current.unlink(missing_ok=True)
-            else:
-                atomic_json(current, json.loads(old))
-            if was_running:
-                service("start")
-                atomic_json(RUN / "health.json", old_health)
-            else:
-                (RUN / "health.json").unlink(missing_ok=True)
-            raise
-        atomic_json(DATA / "settings.json", effective)
-        save_cache(effective, cache)
-        apply_autostart(effective)
+                raise NavaError(reason)
+            atomic_json(DATA / "settings.json", effective)
+            save_cache(effective, cache)
+            autostart_attempted = True
+            apply_autostart(effective)
+        except Exception as error:
+            recovered = recover_connection(lambda: restore_files(snapshot), was_running,
+                                           previous_settings if autostart_attempted else None)
+            raise transaction_error(error, was_running, recovered) from None
         return effective is not config
     finally:
         candidate.unlink(missing_ok=True)
@@ -776,6 +931,15 @@ def preflight():
             raise NavaError("Stop the separate sing-box service before connecting NARA.")
 
 
+def cached_subscription_dns_needs_update(config, cache):
+    dns = cache.get("dns") or {}
+    if config.get("dns_mode", "system") not in SYSTEM_BOOTSTRAP_DNS_MODES or not dns.get("servers"):
+        return False
+    context = cache.get("dns_context") or {}
+    return (not context.get("rule_sets_retained") or
+            ("tun_networks" not in context and next(dns_source_rules(dns.get("rules")), None) is not None))
+
+
 def execute(action, config):
     if action == "save_routing":
         # Offline means settings only. Never stop/start/clean a service, load
@@ -786,6 +950,8 @@ def execute(action, config):
         cache = active_cache(config)
         if not cache.get("nodes"):
             raise NavaError("Saved servers are unavailable. Update the active subscription first.")
+        if cached_subscription_dns_needs_update(config, cache):
+            cache = fetch_subscription(config)
         activate(config, cache)
         return "Routing applied. Internet access verified."
     if action == "update_routing":
@@ -859,8 +1025,6 @@ def execute(action, config):
         return "Disconnected. Automatic start is off."
     if action == "update":
         version = update_core()
-        if running():
-            return "Core %s installed. %s" % (version, "Connection verified." if probe() else "Internet test failed; check your server.")
         return "Core %s is ready." % version
     if action == "probe":
         return "Connection verified." if probe() else "Tunnel is running, but the Internet test failed. Try another server."
@@ -888,7 +1052,8 @@ def execute(action, config):
             update_core()
         cache = active_cache(config)
         expected_hash = hashlib.sha256(config["subscription_url"].encode()).hexdigest()
-        if not cache.get("nodes") or cache.get("source_hash") != expected_hash:
+        if (not cache.get("nodes") or cache.get("source_hash") != expected_hash
+                or cached_subscription_dns_needs_update(config, cache)):
             cache = fetch_subscription(config)
         else:
             job_update("subscription", "Using saved subscription servers…")
@@ -948,9 +1113,8 @@ def status():
 
 def enqueue(params):
     action = params.get("action")
-    if action not in ACTIONS:
+    if not isinstance(action, str) or action not in ACTIONS:
         raise NavaError("Unknown operation.")
-    config = validate_settings(params)
     RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock = (RUN / "operation.lock").open("a")
     try:
@@ -958,14 +1122,26 @@ def enqueue(params):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise NavaError("Another operation is in progress. Wait for it to finish.") from None
+        # Read/merge the latest settings only after serialization. Otherwise a
+        # worker finishing between validation and locking can lose its changes.
+        config = validate_settings(params)
         operation_id = os.urandom(16).hex()
         atomic_json(RUN / "job.json", {"state": "running", "action": action, "stage": "queued", "message": "Preparing…", "updated": int(time.time()), "operation_id": operation_id,
                                       "requested_dns_mode": config["dns_mode"], "requested_subscription_id": config["active_subscription"]})
-        process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "worker", action, str(lock.fileno())],
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True, close_fds=True, pass_fds=(lock.fileno(),))
-        process.stdin.write(json.dumps(config).encode())
-        process.stdin.close()
+        process = None
+        try:
+            process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "worker", action, str(lock.fileno())],
+                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       start_new_session=True, close_fds=True, pass_fds=(lock.fileno(),))
+            process.stdin.write(json.dumps(config).encode())
+            process.stdin.close()
+        except (OSError, ValueError):
+            if process is not None:
+                process.kill()
+                process.wait()
+            message = "Could not start the operation. Check available memory and retry."
+            job_update("error", message, state="error")
+            raise NavaError(message) from None
     finally:
         # The worker inherits the locked open file description and releases it on exit.
         lock.close()

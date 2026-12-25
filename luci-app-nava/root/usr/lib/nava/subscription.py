@@ -4,16 +4,76 @@ import copy
 import hashlib
 import ipaddress
 import json
+import math
 import re
 import uuid
 from urllib.parse import parse_qs, unquote, urlsplit
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_NODES = 1000
+MAX_JSON_DEPTH = 32
+MAX_JSON_ITEMS = 100000
+MAX_QUERY_FIELDS = 128
+SYSTEM_BOOTSTRAP_DNS_MODES = {"default", "system"}
+DNS_MODES = SYSTEM_BOOTSTRAP_DNS_MODES | {"cloudflare", "google", "opendns", "custom"}
 
 
 class NavaError(Exception):
     pass
+
+
+def subscription_json(content):
+    """Bound untrusted JSON before decoding or recursively copying its objects."""
+    quoted = escaped = False
+    depth = items = 0
+    for character in content:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif character in "[{":
+            depth += 1
+            items += 1
+            if depth > MAX_JSON_DEPTH:
+                raise NavaError("Subscription JSON is nested too deeply.")
+        elif character in "]}":
+            depth -= 1
+        elif character == ",":
+            items += 1
+        if items > MAX_JSON_ITEMS:
+            raise NavaError("Subscription JSON contains too many values.")
+    try:
+        data = json.loads(content)
+        pending = [data]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+            elif isinstance(value, str):
+                # JSON permits escaped surrogate code units which UTF-8 and
+                # the cache writer cannot represent as independent values.
+                value.encode("utf-8")
+            elif isinstance(value, float) and not math.isfinite(value):
+                raise ValueError()
+        return data
+    except (ValueError, UnicodeError, RecursionError):
+        raise NavaError("Subscription contains invalid JSON.") from None
+
+
+def external_option(key, allow_process=False):
+    # sing-box uses Go's case-insensitive JSON field matching. Checking only
+    # lowercase spellings allows Certificate_Path to bypass the file guard.
+    key = key.lower()
+    return (key in {"path", "command", "detour", "certificate_provider", "acme", "data_directory"}
+            or key.endswith("_path") and not (allow_process and key in {"process_path", "process_path_regex"}))
 
 
 def decode64(value):
@@ -24,18 +84,27 @@ def decode64(value):
         raise NavaError("Invalid Base64 subscription or credentials.") from None
 
 
+def query_fields(value, keep_blank_values=False):
+    try:
+        return parse_qs(value, keep_blank_values=keep_blank_values, max_num_fields=MAX_QUERY_FIELDS)
+    except ValueError:
+        raise NavaError("Server link contains too many query parameters.") from None
+
+
 def port(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise NavaError("Missing or invalid server port.")
     try:
         result = int(value)
     except (ValueError, TypeError):
         raise NavaError("Missing or invalid server port.") from None
-    if isinstance(value, bool) or not 1 <= result <= 65535:
+    if not 1 <= result <= 65535:
         raise NavaError("Server port must be between 1 and 65535.")
     return result
 
 
 def host(value):
-    if not isinstance(value, str) or not value or len(value) > 253 or re.search(r"[\s/@\\\x00-\x1f]", value):
+    if not isinstance(value, str) or not value or len(value) > 253 or re.search(r"[\s/@\\\x00-\x1f\x7f]", value):
         raise NavaError("Invalid server address.")
     return value
 
@@ -79,7 +148,7 @@ def transport_options(q):
             transport["headers"] = {"Host": q["host"]}
         # v2rayN's ?ed= convention is a transport option, not part of the WS path.
         p = urlsplit(transport["path"])
-        early = parse_qs(p.query).get("ed", [None])[0]
+        early = query_fields(p.query).get("ed", [None])[0]
         if early is not None:
             try:
                 transport["max_early_data"] = int(early)
@@ -105,7 +174,7 @@ def transport_options(q):
 def uri_node(line):
     if line.startswith("vmess://"):
         try:
-            v = json.loads(decode64(line[8:].split("#", 1)[0]))
+            v = subscription_json(decode64(line[8:].split("#", 1)[0]))
             server = host(v.get("add"))
             node = {"type": "vmess", "server": server, "server_port": port(v.get("port")),
                     "uuid": valid_uuid(v.get("id")), "security": v.get("scy") or "auto", "alter_id": int(v.get("aid") or 0)}
@@ -127,7 +196,7 @@ def uri_node(line):
             raise NavaError("Invalid VMess JSON link.") from None
     if line.startswith("ss://"):
         query = line.split("?", 1)[1].split("#", 1)[0] if "?" in line else ""
-        if parse_qs(query).get("plugin"):
+        if query_fields(query).get("plugin"):
             raise NavaError("Shadowsocks plugins require external executables and are not supported.")
         raw = line[5:].split("#", 1)[0].split("?", 1)[0].rstrip("/")
         if "@" not in raw:
@@ -138,8 +207,8 @@ def uri_node(line):
         if kind not in ("vless", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls"):
             raise NavaError("Unsupported subscription protocol.")
         server = host(u.hostname)
-        node = {"type": kind, "server": server, "server_port": port(u.port or (443 if kind in ("hysteria2", "tuic", "anytls", "trojan") else None))}
-        q = {k: v[-1] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
+        node = {"type": kind, "server": server, "server_port": port(u.port if u.port is not None else (443 if kind in ("hysteria2", "tuic", "anytls", "trojan") else None))}
+        q = {k: v[-1] for k, v in query_fields(u.query, keep_blank_values=True).items()}
         username, password = unquote(u.username or ""), unquote(u.password or "")
         if kind == "shadowsocks":
             auth = unquote(u.netloc.rsplit("@", 1)[0])
@@ -187,8 +256,9 @@ PROTOCOL_FIELDS = {
     "vless": {"uuid", "flow", "packet_encoding"},
     "vmess": {"uuid", "security", "alter_id", "global_padding", "authenticated_length", "packet_encoding"},
     "trojan": {"password"}, "shadowsocks": {"method", "password", "udp_over_tcp"},
-    "hysteria2": {"password", "up_mbps", "down_mbps", "obfs", "server_ports", "hop_interval"},
-    "tuic": {"uuid", "password", "congestion_control", "udp_relay_mode", "zero_rtt_handshake", "heartbeat"},
+    "hysteria2": {"password", "up_mbps", "down_mbps", "obfs", "server_ports", "hop_interval", "hop_interval_max",
+                  "bbr_profile", "disable_chrome_parrot"},
+    "tuic": {"uuid", "password", "congestion_control", "udp_relay_mode", "udp_over_stream", "zero_rtt_handshake", "heartbeat"},
     "anytls": {"password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session"},
     "socks": {"version", "username", "password", "udp_over_tcp"},
     "http": {"username", "password", "path", "headers"},
@@ -211,7 +281,7 @@ def native_node(value):
     def validate_nested(obj):
         if isinstance(obj, dict):
             for key, child in obj.items():
-                if key.endswith("_path") or key in ("path", "command", "detour", "certificate_provider"):
+                if external_option(key):
                     # Only a transport/HTTP URL path is allowed, checked outside this walk.
                     raise NavaError("External files and executable options are not allowed in subscriptions.")
                 validate_nested(child)
@@ -251,19 +321,25 @@ def _subscription_dns(data):
         raise NavaError("Subscription DNS must be an object with a servers array.")
     if len(raw.get("servers", [])) > 32:
         raise NavaError("Subscription contains too many DNS servers.")
-    def check_inline(value):
+    def check_inline(value, https_server=False):
         if isinstance(value, dict):
             for key, child in value.items():
-                if key in {"command", "certificate_provider"} or (key.endswith("_path") and key not in {"process_path", "process_path_regex"}):
+                if (external_option(key, allow_process=True) and key.lower() != "detour"
+                        and not (https_server and key == "path" and isinstance(child, str))):
                     raise NavaError("Subscription DNS requires external files or services. Request an inline DNS configuration.")
                 check_inline(child)
         elif isinstance(value, list):
             for child in value:
                 check_inline(child)
-    check_inline(raw)
+    check_inline({key: value for key, value in raw.items() if key != "servers"})
     for server in raw.get("servers", []):
-        if isinstance(server, dict) and "path" in server and server.get("type") not in {"https", "http3", "h3"}:
-            raise NavaError("Subscription DNS cannot read external files.")
+        if not isinstance(server, dict):
+            raise NavaError("Each subscription DNS server must be an object.")
+        # A URL path is allowed only when the core cannot interpret a second
+        # case variant of "type" as a different server that reads a file.
+        https_server = (server.get("type") in ("https", "http3", "h3")
+                        and not any(key != "type" and key.lower() == "type" for key in server))
+        check_inline(server, https_server)
     return copy.deepcopy(raw), []
 
 
@@ -287,11 +363,60 @@ def dns_rule_set_references(dns):
     return references
 
 
+def dns_source_rules(rules):
+    """Find CIDR matches that can be translated independently of other matchers."""
+    if not isinstance(rules, list):
+        return
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        if rule.get("type") == "logical":
+            yield from dns_source_rules(rule.get("rules"))
+        elif "source_ip_cidr" in rule and not {"inbound", "rule_set", "source_ip_is_private", "source_geoip"} & rule.keys():
+            yield rule
+
+
+def dns_networks(addresses):
+    if isinstance(addresses, str):
+        addresses = [addresses]
+    if not isinstance(addresses, list) or not all(isinstance(item, str) for item in addresses):
+        return set()
+    try:
+        return {str(ipaddress.ip_network(item, strict=False)) for item in addresses}
+    except ValueError:
+        return set()
+
+
+def subscription_tun_networks(data):
+    inbounds = data.get("inbounds")
+    groups = []
+    for inbound in inbounds if isinstance(inbounds, list) else []:
+        if not isinstance(inbound, dict) or inbound.get("type") != "tun":
+            continue
+        networks = dns_networks(inbound.get("address"))
+        if networks:
+            groups.append(sorted(networks))
+    return groups
+
+
+def adapt_tun_dns_rules(dns, tunnel_networks):
+    if not tunnel_networks:
+        return
+    for rule in dns_source_rules(dns.get("rules")):
+        networks = dns_networks(rule["source_ip_cidr"])
+        if networks and sorted(networks) in tunnel_networks:
+            # The imported client TUN is replaced by the router's TUN and
+            # dnsmasq delivers its requests through a loopback DNS inbound.
+            del rule["source_ip_cidr"]
+            rule["inbound"] = ["tun-in", "nava-dns-in"]
+
+
 def _subscription_dns_context(data, nodes):
     """Retain dependencies required by the subscription's unchanged DNS rules."""
     if not isinstance(data, dict) or not isinstance(data.get("dns"), dict):
         return {}
-    context = {"outbounds": [], "rule_sets_retained": True}
+    context = {"outbounds": [], "rule_sets_retained": True,
+               "tun_networks": subscription_tun_networks(data)}
     route = data.get("route", {})
     if isinstance(route, dict) and "default_domain_resolver" in route:
         context["domain_resolver"] = copy.deepcopy(route["default_domain_resolver"])
@@ -311,7 +436,7 @@ def _subscription_dns_context(data, nodes):
     def retain(tag):
         if tag in {"proxy", "auto", "direct"} or tag in added or any(n["id"] == tag for n in nodes):
             return
-        if tag in visiting or tag not in originals:
+        if tag in visiting or tag not in originals or len(visiting) >= MAX_JSON_DEPTH:
             raise NavaError("Subscription DNS has an unresolved outbound dependency. Choose a DNS override or ask the provider for a compatible configuration.")
         visiting.add(tag)
         source = originals[tag]
@@ -319,7 +444,7 @@ def _subscription_dns_context(data, nodes):
             outbound = {"type": "selector", "tag": tag, "outbounds": [leaves[tag]], "default": leaves[tag]}
         elif source.get("type") == "direct":
             outbound = {"type": "direct", "tag": tag}
-        elif source.get("type") in {"selector", "urltest"}:
+        elif source.get("type") in ("selector", "urltest"):
             allowed = {"type", "tag", "outbounds", "default", "url", "interval", "tolerance", "idle_timeout", "interrupt_exist_connections"}
             if set(source) - allowed or not isinstance(source.get("outbounds"), list) or not all(isinstance(t, str) for t in source["outbounds"]):
                 raise NavaError("Subscription DNS depends on an unsupported outbound group. Choose a DNS override.")
@@ -340,13 +465,16 @@ def _subscription_dns_context(data, nodes):
         if not isinstance(definitions, list):
             raise NavaError("Subscription DNS has invalid rule-set definitions. Update the subscription or choose a DNS override.")
         retained, found = [], set()
-        clients = {item["tag"]: item for item in (data.get("http_clients") or [])
+        client_values = data.get("http_clients") or []
+        if not isinstance(client_values, list):
+            raise NavaError("Subscription DNS has invalid HTTP client definitions.")
+        clients = {item["tag"]: item for item in client_values
                    if isinstance(item, dict) and isinstance(item.get("tag"), str)}
         needed_clients = {}
         def check_files(value):
             if isinstance(value, dict):
                 for key, child in value.items():
-                    if key in {"path", "command", "certificate_provider"} or (key.endswith("_path") and key not in {"process_path", "process_path_regex"}):
+                    if external_option(key, allow_process=True) and key.lower() != "detour":
                         raise NavaError("Subscription DNS rule sets require external files or services. Choose a DNS override or request remote or inline rule sets.")
                     check_files(child)
             elif isinstance(value, list):
@@ -411,7 +539,11 @@ def parse_subscription_bundle(content, include_context=False):
             content = content.decode("utf-8-sig")
         except UnicodeError:
             raise NavaError("Subscription is not UTF-8 text.") from None
-    if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_BYTES:
+    try:
+        content_bytes = len(content.encode("utf-8")) if isinstance(content, str) else MAX_BYTES + 1
+    except UnicodeError:
+        raise NavaError("Subscription is not UTF-8 text.") from None
+    if content_bytes > MAX_BYTES:
         raise NavaError("Subscription exceeds 8 MiB.")
     content = content.strip()
     if not content:
@@ -422,10 +554,7 @@ def parse_subscription_bundle(content, include_context=False):
         content = decode64(content).strip()
     warnings, parsed, subscription_dns, data = [], [], None, None
     if content.startswith(("{", "[")):
-        try:
-            data = json.loads(content)
-        except ValueError:
-            raise NavaError("Subscription contains invalid JSON.") from None
+        data = subscription_json(content)
         values = data.get("outbounds") if isinstance(data, dict) else data
         if not isinstance(values, list):
             raise NavaError("Expected a sing-box outbounds array.")
@@ -521,13 +650,14 @@ def _is_ip(value):
 
 
 def _dns_options(mode, custom_dns, subscription_dns, ipv6):
-    mode = mode or "default"
-    if mode == "default":
+    if mode in SYSTEM_BOOTSTRAP_DNS_MODES:
+        if subscription_dns and subscription_dns.get("servers"):
+            return copy.deepcopy(subscription_dns)
         return None
     presets = {
         "cloudflare": ("1.1.1.1", "cloudflare-dns.com"),
         "google": ("8.8.8.8", "dns.google"),
-        "opendns": ("208.67.222.222", "doh.opendns.com")
+        "opendns": ("208.67.220.220", "doh.opendns.com")
     }
     if mode == "custom":
         servers = _custom_dns_servers(custom_dns)
@@ -558,7 +688,7 @@ def _dns_options(mode, custom_dns, subscription_dns, ipv6):
     ], "final": "remote-dns", "strategy": "prefer_ipv4" if ipv6 else "ipv4_only"}
 
 
-def build_config(nodes, selected="auto", ipv6=True, dns_mode="default", custom_dns="", subscription_dns=None, subscription_context=None):
+def build_config(nodes, selected="auto", ipv6=True, dns_mode="system", custom_dns="", subscription_dns=None, subscription_context=None):
     if not nodes:
         raise NavaError("No servers are available.")
     ids = [n["id"] for n in nodes]
@@ -588,26 +718,41 @@ def build_config(nodes, selected="auto", ipv6=True, dns_mode="default", custom_d
         ]}
     }
 
+    dns_mode = dns_mode or "system"
+    use_subscription_dns = dns_mode in SYSTEM_BOOTSTRAP_DNS_MODES
     dns = _dns_options(dns_mode, custom_dns, subscription_dns, ipv6)
-    default_dns = dns_mode in {"default", None, ""}
-    use_dns_engine = not default_dns
-    if dns is not None:
-        config["dns"] = dns
-    if default_dns:
-        # Disable the core's implicit native DNS hijack while leaving its
-        # ordinary system defaults alone. Import no subscription DNS engine,
-        # resolver references, download clients or DNS-only outbounds.
+    if dns is None:
+        # Leave DNS handling to OpenWrt when there is no chosen DNS engine.
         config["inbounds"][0]["dns_mode"] = "disabled"
         for outbound in config["outbounds"]:
             outbound.pop("domain_resolver", None)
+        return config
+
+    config["dns"] = dns
+    if use_subscription_dns:
+        context = subscription_context or {}
+        if context.get("error"):
+            raise NavaError(context["error"])
+        adapt_tun_dns_rules(dns, context.get("tun_networks"))
+        if "domain_resolver" in context:
+            config["route"]["default_domain_resolver"] = copy.deepcopy(context["domain_resolver"])
+        if context.get("rule_set"):
+            config["route"]["rule_set"] = copy.deepcopy(context["rule_set"])
+        if context.get("http_clients"):
+            config["http_clients"] = copy.deepcopy(context["http_clients"])
+        config["outbounds"].extend(copy.deepcopy(context.get("outbounds", [])))
     else:
         config["route"]["default_domain_resolver"] = "bootstrap"
         for outbound in config["outbounds"]:
             if "domain_resolver" in outbound:
                 outbound["domain_resolver"] = "bootstrap"
-    if use_dns_engine:
-        # Only explicit DNS providers opt in to interception and temporary
-        # router dnsmasq forwarding. Default never installs this listener.
+    # A local-only policy already uses the system resolver. Do not forward
+    # dnsmasq back to sing-box in that case.
+    local_only = (use_subscription_dns and len(dns["servers"]) == 1
+                  and dns["servers"][0].get("type") == "local" and not dns.get("rules"))
+    if local_only:
+        config["inbounds"][0]["dns_mode"] = "disabled"
+    else:
         config["inbounds"].append({"type": "direct", "tag": "nava-dns-in", "listen": "127.0.0.1",
                                    "listen_port": 15353, "override_port": 53})
         config["route"]["rules"].insert(0, {"port": 53, "action": "hijack-dns"})

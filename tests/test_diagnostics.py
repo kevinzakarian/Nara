@@ -15,7 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'luci-app-nava/root/usr/lib/nava'))
 import diagnostics as d
 import manager as m
-from subscription import NavaError, parse_subscription
+from subscription import NavaError, parse_subscription, parse_subscription_bundle
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -83,6 +83,27 @@ class DiagnosticTests(unittest.TestCase):
                 path.write_text(json.dumps(candidate))
                 result = subprocess.run([os.environ['SING_BOX_TEST_BINARY'], 'check', '-c', str(path)], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_isolated_default_dns_loads_only_the_provider_dependencies(self):
+        profile = {
+            'dns': {'servers': [{'type': 'tcp', 'tag': 'remote', 'server': '198.18.0.1', 'detour': 'dns-group'}]},
+            'outbounds': [
+                {'type': 'socks', 'tag': name, 'server': address, 'server_port': 1080}
+                for name, address in [('selected', '192.0.2.1'), ('dns-proxy', '192.0.2.2'), ('other', '192.0.2.3')]
+            ] + [{'type': 'selector', 'tag': 'dns-group', 'outbounds': ['dns-proxy']}],
+        }
+        nodes, _, dns, context = parse_subscription_bundle(json.dumps(profile), include_context=True)
+        cache = {'nodes': nodes, 'dns': dns, 'dns_context': context}
+        selected, dns_proxy, unrelated = [node['id'] for node in nodes]
+        candidate = d.isolated_config(cache, selected, m.DEFAULTS, 29080, 'eth0')
+        outbounds = {item['tag']: item for item in candidate['outbounds']}
+        self.assertEqual(outbounds['proxy']['outbounds'], [selected])
+        self.assertEqual(outbounds['dns-group']['outbounds'], ['dns-proxy'])
+        self.assertEqual(outbounds['dns-proxy']['outbounds'], [dns_proxy])
+        self.assertIn(dns_proxy, outbounds)
+        self.assertNotIn(unrelated, outbounds)
+        self.assertEqual(candidate['dns'], dns)
+        self.assertEqual([inbound['tag'] for inbound in candidate['inbounds']], ['health-in'])
 
     @unittest.skipUnless(os.environ.get('SING_BOX_TEST_BINARY'), 'Set SING_BOX_TEST_BINARY for actual proxy URL testing')
     def test_url_test_uses_selected_proxy_and_distinguishes_site_restrictions(self):

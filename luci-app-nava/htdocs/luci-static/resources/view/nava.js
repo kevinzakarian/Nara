@@ -22,7 +22,9 @@ return view.extend({
 		var pending = false;
 		var pendingAction = '';
 		var activeOperation = '';
-		var retiredOperations = new Set();
+		var statusEpoch = 0;
+		var statusRequest = 0;
+		var lastStatusResponse = 0;
 		var dirty = false;
 		var generalDirty = false;
 		var routingDirty = false;
@@ -32,6 +34,8 @@ return view.extend({
 		var subscriptionId = (current.settings || {}).active_subscription || '';
 		var subscriptionSignature = '';
 		var modalOpen = false;
+		var modalLoading = false;
+		var modalGeneration = 0;
 		var editingSubscriptionId = '';
 		function el(tag, cls, content) {
 			// Never give untrusted subscription names or messages to LuCI as HTML.
@@ -54,7 +58,7 @@ return view.extend({
 		function notify(message, error) { ui.addNotification(null, el('p', '', message), error ? 'error' : 'info'); }
 		var root = el('div', 'nava');
 		root.setAttribute('dir', 'ltr');
-		var style = E('link', { rel: 'stylesheet', href: L.resource('nava/nava.css') + '?v=1.0.0-30' });
+		var style = E('link', { rel: 'stylesheet', href: L.resource('nava/nava.css') + '?v=1.0.0-35' });
 		var badge = el('span', 'nv-badge', 'Checking status');
 		var statusTitle = el('h2', '', 'Ready when you are');
 		var statusDescription = el('p', 'nv-muted', 'Add your subscription to get started.');
@@ -76,14 +80,15 @@ return view.extend({
 		var autoStart = E('input', { type: 'checkbox', id: 'nv-autostart' });
 		var ipv6 = E('input', { type: 'checkbox', id: 'nv-ipv6' });
 		var dnsSelect = E('select', { id: 'nv-dns', 'aria-label': 'DNS provider' }, [
-			E('option', { value: 'default' }, 'Default DNS'),
+			E('option', { value: 'system' }, 'System DNS'),
 			E('option', { value: 'cloudflare' }, 'Cloudflare · 1.1.1.1'),
 			E('option', { value: 'google' }, 'Google · 8.8.8.8'),
-			E('option', { value: 'opendns' }, 'OpenDNS · 208.67.222.222'),
+			E('option', { value: 'opendns' }, 'OpenDNS · 208.67.220.220'),
 			E('option', { value: 'custom' }, 'Custom DNS')
 		]);
 		var customDns = E('input', { type: 'text', id: 'nv-custom-dns', placeholder: '9.9.9.9 or https://dns.quad9.net/dns-query', autocomplete: 'off', 'aria-label': 'Custom DNS servers' });
-		var dnsNote = el('p', 'nv-field-note', 'No DNS configuration. Use the system defaults; subscription DNS settings are not imported.');
+		var systemDnsNote = 'Use the DNS settings provided by the subscription. If it defines no DNS servers, use the router DNS.';
+		var dnsNote = el('p', 'nv-field-note', systemDnsNote);
 		var refreshed = el('small', 'nv-last-updated', 'Last updated: Never');
 		var warnings = el('div', 'nv-warnings');
 		var reconnect = E('button', { type: 'button', id: 'nv-reconnect', 'class': 'nv-button nv-primary' }, 'Apply & reconnect');
@@ -153,7 +158,7 @@ return view.extend({
 		var updateAll = E('button', { type: 'button', 'class': 'nv-button nv-secondary' }, 'Update all subscriptions');
 		var newSubscription = E('button', { type: 'button', 'class': 'nv-button nv-primary' }, 'New subscription');
 		var modalTitle = el('h3', '', 'New subscription');
-		var modalDescription = el('p', 'nv-muted', 'Add a name and an HTTP or HTTPS link. The server list is downloaded automatically before saving.');
+		var modalDescription = el('p', 'nv-muted', 'Add a name and an HTTP/HTTPS subscription URL or Sing-box app import link. The server list is downloaded automatically before saving.');
 		var modal = el('div', 'nv-modal');
 		modal.hidden = true;
 		modal.setAttribute('role', 'dialog');
@@ -184,7 +189,9 @@ return view.extend({
 			if (next >= 0) { event.preventDefault(); showTab(tabItems[next][1]); tabItems[next][0].focus(); }
 		}); });
 		function closeSubscriptionModal() {
+			modalGeneration++;
 			modalOpen = false;
+			modalLoading = false;
 			modal.hidden = true;
 			subscription.value = '';
 			subscriptionName.value = '';
@@ -192,39 +199,42 @@ return view.extend({
 			newSubscription.focus();
 		}
 		function openSubscriptionModal(item) {
+			var generation = ++modalGeneration;
 			modalOpen = true;
 			editingSubscriptionId = item && item.id || '';
+			modalLoading = !!editingSubscriptionId;
 			subscription.value = '';
 			subscriptionName.value = item && item.name || '';
 			text(modalTitle, editingSubscriptionId ? 'Edit subscription' : 'New subscription');
-			text(modalDescription, editingSubscriptionId ? 'Edit the saved name and subscription link.' : 'Add a name and an HTTP or HTTPS link. The server list is downloaded automatically before saving.');
+			text(modalDescription, editingSubscriptionId ? 'Edit the saved name and subscription link.' : 'Add a name and an HTTP/HTTPS subscription URL or Sing-box app import link. The server list is downloaded automatically before saving.');
 			subscription.placeholder = editingSubscriptionId ? 'Loading saved URL…' : 'https://provider.com/subscription/…';
 			modal.hidden = false;
+			paint(current);
 			subscriptionName.focus();
 			if (editingSubscriptionId) {
 				var requestedId = editingSubscriptionId;
 				modalSave.disabled = true;
 				subscription.disabled = true;
 				getSubscription(requestedId).then(function(result) {
-					if (!modalOpen || editingSubscriptionId !== requestedId) return;
+					if (!modalOpen || modalGeneration !== generation) return;
 					if (!result.ok) throw new Error(result.error || 'Could not load the saved link.');
 					subscription.value = result.url;
 					subscription.placeholder = 'HTTP or HTTPS subscription URL';
-					subscription.disabled = false;
-					modalSave.disabled = false;
+					modalLoading = false;
+					paint(current);
 				}).catch(function(error) {
-					if (!modalOpen || editingSubscriptionId !== requestedId) return;
+					if (!modalOpen || modalGeneration !== generation) return;
 					notify(error.message, true);
 					closeSubscriptionModal();
 				});
-			} else { subscription.disabled = false; }
+			}
 		}
 		function syncSettings(state) {
 			var options = state.settings || {};
 			select.value = options.selected || 'auto';
 			autoStart.checked = !!options.autostart;
 			ipv6.checked = options.ipv6 !== false;
-			dnsSelect.value = options.dns_mode || 'default';
+			dnsSelect.value = options.dns_mode === 'default' ? 'system' : options.dns_mode || 'system';
 			customDns.value = options.custom_dns || '';
 			subscriptionId = options.active_subscription || '';
 			subscriptionSelect.value = subscriptionId;
@@ -235,7 +245,7 @@ return view.extend({
 			var labels = { pending: 'Testing…', failed: 'Failed', no_reply: 'No reply', not_applicable: 'N/A', restricted: 'Restricted' };
 			var passed = result.state === 'ok';
 			var label = passed ? result.ms + ' ms' : labels[result.state] || (tests.error ? 'Failed' : '—');
-			var cell = E('td', { 'class': passed ? 'nv-result-good' : result.state === 'restricted' ? 'nv-result-restricted' : '' }, label);
+			var cell = E('td', { 'class': passed ? 'nv-result-good' : result.state === 'restricted' ? 'nv-result-restricted' : '' }, [document.createTextNode(String(label))]);
 			if (result.tested) cell.appendChild(el('small', 'nv-result-count', result.passed + '/' + (result.applicable || result.tested) + ' passed'));
 			if (key === 'url_test' && tests.target) cell.appendChild(el('small', 'nv-result-target', targetChoices[tests.target] || tests.target));
 			cell.title = tests.error || (result.state === 'not_applicable' ? 'UDP protocols do not have a TCP endpoint.' :
@@ -245,8 +255,6 @@ return view.extend({
 			return cell;
 		}
 		function paint(state) {
-			var operation = (state.job || {}).operation_id;
-			if (retiredOperations.has(operation) || (activeOperation && operation !== activeOperation)) return;
 			current = state;
 			if (!dirty) syncSettings(state);
 			if (!generalDirty) skinSelect.value = (state.settings || {}).skin === 'orange' ? 'orange' : 'default';
@@ -294,12 +302,16 @@ return view.extend({
 			controls.forEach(function(control) { control.disabled = !!busy || !writable; });
 			reconnect.disabled = !!busy || !writable || !subscriptionId;
 			newSubscription.disabled = !!busy || !writable;
+			subscription.disabled = !!busy || !writable || modalLoading;
+			subscriptionName.disabled = !!busy || !writable;
 			modalSave.disabled = !!busy || !writable || subscription.disabled;
 			updateAll.disabled = !!busy || !writable || !(state.subscriptions || []).length;
 			testAll.disabled = !!busy || !writable || !(state.subscriptions || []).length;
 			urlTarget.disabled = !!busy || !writable;
 			customDns.hidden = dnsSelect.value !== 'custom';
-			dnsNote.textContent = dnsSelect.value === 'custom' ? 'Use IP addresses, hostnames or DNS URLs separated by commas. Router DNS is forwarded to your chosen resolver while connected. Apply & reconnect to use changes.' : dnsSelect.value === 'default' ? 'No DNS configuration. Use the system defaults; subscription DNS settings are not imported.' : 'The selected provider is reached through the proxy tunnel.';
+			dnsNote.textContent = dnsSelect.value === 'custom' ? 'Use IP addresses, hostnames or DNS URLs separated by commas. Router DNS is forwarded to your chosen resolver while connected. Apply & reconnect to use changes.' :
+				dnsSelect.value === 'system' ? systemDnsNote :
+				'The selected provider is reached through the proxy tunnel.';
 			var job = state.job || {};
 			text(progress, pending ? (savingSkin ? 'Saving skin…' : savingRouting ? 'Saving routing settings…' : updatingRouting ? 'Updating routing lists…' : 'Preparing…') : job.message || '');
 			var obsoleteError = job.state === 'error' && dirty &&
@@ -310,7 +322,7 @@ return view.extend({
 			if (subSignature !== subscriptionSignature) {
 				subscriptionSignature = subSignature;
 				while (subscriptionSelect.options.length > 1) subscriptionSelect.remove(1);
-				(state.subscriptions || []).forEach(function(item) { subscriptionSelect.appendChild(E('option', { value: item.id }, item.name)); });
+				(state.subscriptions || []).forEach(function(item) { subscriptionSelect.appendChild(E('option', { value: item.id }, [document.createTextNode(String(item.name))])); });
 				if (!(state.subscriptions || []).some(function(item) { return item.id === subscriptionId; })) subscriptionId = '';
 				subscriptionSelect.value = subscriptionId;
 				while (subscriptionTableBody.firstChild) subscriptionTableBody.removeChild(subscriptionTableBody.firstChild);
@@ -334,7 +346,7 @@ return view.extend({
 						var name = el('div', 'nv-sub-name', item.name);
 						name.appendChild(el('small', item.active ? 'nv-status-active' : 'nv-muted', item.active ? 'Active' : 'Saved'));
 						subscriptionTableBody.appendChild(E('tr', {}, [
-							E('td', {}, [name]), E('td', { 'class': 'nv-protocols' }, types || 'Update to detect'),
+							E('td', {}, [name]), E('td', { 'class': 'nv-protocols' }, [document.createTextNode(types || 'Update to detect')]),
 							resultCell(item, 'ping'), resultCell(item, 'tcping'), resultCell(item, 'url_test'),
 							E('td', { 'class': 'nv-table-actions' }, [el('div', 'nv-row-actions', [refresh, edit, remove])])
 						]));
@@ -370,26 +382,36 @@ return view.extend({
 				notify(job.message, true);
 			}
 		}
+		function readStatus() {
+			var epoch = statusEpoch, request = ++statusRequest;
+			return getStatus().then(function(state) {
+				// A slow response issued before an action or before a newer status
+				// response must not restore stale connection settings or job state.
+				if (epoch !== statusEpoch || request < lastStatusResponse) return null;
+				if (!state.ok) throw new Error(state.error || 'Status is unavailable.');
+				lastStatusResponse = request;
+				return state;
+			});
+		}
 		function refreshStatus() {
 			if (refreshing) return Promise.resolve();
 			refreshing = true;
-			return getStatus().then(function(state) {
-				if (!state.ok) throw new Error(state.error || 'Status is unavailable.');
-				paint(state);
+			return readStatus().then(function(state) {
+				if (state) paint(state);
 			}).catch(function() {
 				text(badge, 'Status unavailable');
 				text(statusDescription, 'Could not reach the router. Check your local connection.');
 			}).finally(function() { refreshing = false; });
 		}
 		function act(action, overrides) {
-			if (pending || current.busy || !writable) return;
+			if (pending || current.busy || activeOperation || !writable) return;
 			overrides = overrides || {};
 			var url = overrides.url !== undefined ? String(overrides.url).trim() : '';
 			var targetId = overrides.subscriptionId !== undefined ? overrides.subscriptionId : subscriptionId;
 			var targetName = overrides.subscriptionName !== undefined ? overrides.subscriptionName : '';
 			if (action === 'save') targetId = (current.settings || {}).active_subscription || '';
-			if (url && !/^https?:\/\//i.test(url)) {
-				notify('Enter a valid HTTP or HTTPS subscription URL.', true);
+			if (url && !/^(https?:\/\/|sing-box:\/\/import-remote-profile\?)/i.test(url)) {
+				notify('Enter an HTTP/HTTPS subscription URL or Sing-box app import link.', true);
 				subscription.focus();
 				return;
 			}
@@ -400,6 +422,7 @@ return view.extend({
 			}
 			pendingAction = action;
 			pending = true;
+			statusEpoch++;
 			paint(current);
 			var editsSettings = ['connect', 'refresh', 'save', 'select_subscription', 'delete_subscription'].indexOf(action) >= 0;
 			var libraryAction = ['add_subscription', 'edit_subscription', 'update_subscription', 'delete_subscription'].indexOf(action) >= 0;
@@ -407,19 +430,27 @@ return view.extend({
 			var selectedServer = action === 'save' && subscriptionId !== options.active_subscription ? options.selected || 'auto' : select.value;
 			return runAction(action, url, editsSettings || libraryAction ? targetId : '', targetName,
 				editsSettings ? selectedServer : options.selected || 'auto', editsSettings ? ipv6.checked : options.ipv6 !== false,
-				editsSettings ? autoStart.checked : !!options.autostart, editsSettings ? dnsSelect.value : options.dns_mode || 'default',
+				editsSettings ? autoStart.checked : !!options.autostart, editsSettings ? dnsSelect.value : options.dns_mode || 'system',
 				editsSettings ? customDns.value.trim() : options.custom_dns || '', urlTarget.value, skinSelect.value, routingOn.checked, routingIp.value, routingDomain.value, directIps.value, directDomains.value, vpnIps.value, vpnDomains.value)
 				.then(function(result) {
 					if (!result.ok) throw new Error(result.error || 'The operation could not start.');
-					var previousOperation = (current.job || {}).operation_id;
-					if (previousOperation && previousOperation !== result.operation_id) retiredOperations.add(previousOperation);
-					activeOperation = result.operation_id || '';
+					var operation = result.operation_id || '';
+					activeOperation = operation;
 					// Keep edits until the worker reports successful persistence.
 					var waitForCompletion = function() {
-						return getStatus().then(function(state) {
-							if (!state.ok) throw new Error(state.error || 'Status is unavailable.');
-							if (activeOperation && (state.job || {}).operation_id !== activeOperation) {
-								if (root.isConnected) window.setTimeout(waitForCompletion, 2000);
+							if (activeOperation !== operation) return Promise.resolve();
+						return readStatus().then(function(state) {
+							if (!state) {
+								if (root.isConnected && activeOperation === operation) window.setTimeout(waitForCompletion, 2000);
+								return;
+							}
+							if (operation && (state.job || {}).operation_id !== operation) {
+								// Another page may start a job after ours finishes, before
+								// this page sees completion. Follow the current router state.
+								activeOperation = '';
+								pending = false;
+								paint(state);
+								notify('Another session changed NARA. Your unsaved changes have been kept.', false);
 								return;
 							}
 							pending = false;
@@ -433,7 +464,7 @@ return view.extend({
 							paint(state);
 							if (state.busy && root.isConnected) window.setTimeout(waitForCompletion, 2000);
 						}).catch(function() {
-							if (activeOperation && root.isConnected) window.setTimeout(waitForCompletion, 5000);
+							if (activeOperation === operation && root.isConnected) window.setTimeout(waitForCompletion, 5000);
 						});
 					};
 					return waitForCompletion();
@@ -465,7 +496,7 @@ return view.extend({
 			}
 			act(editingSubscriptionId ? 'edit_subscription' : 'add_subscription', { url: subscription.value, subscriptionId: editingSubscriptionId, subscriptionName: subscriptionName.value, closeModal: true });
 		});
-		document.addEventListener('keydown', function(event) {
+		root.addEventListener('keydown', function(event) {
 			if (event.key === 'Escape' && modalOpen) closeSubscriptionModal();
 		});
 		function metric(label, value) { return el('div', 'nv-metric', [el('span', '', label), value]); }
@@ -518,7 +549,7 @@ return view.extend({
 				el('div', 'nv-routing-field', [el('span', 'nv-routing-kind', 'IP ADDRESSES'), E('label', { 'for': 'nv-routing-ip', 'class': 'nv-label' }, 'IP list'), routingIp, routingIpStatus]),
 				el('div', 'nv-routing-field', [el('span', 'nv-routing-kind', 'DOMAIN NAMES'), E('label', { 'for': 'nv-routing-domain', 'class': 'nv-label' }, 'Domain list'), routingDomain, routingDomainStatus])]),
 			el('div', 'nv-routing-flow', [el('div', '', [el('strong', '', 'IP or domain matches'), el('span', '', 'Direct connection')]), el('div', '', [el('strong', '', 'No match'), el('span', '', 'Selected VPN server')])]),
-			el('p', 'nv-field-note', 'Domain rules use the hostname visible to sing-box. Encrypted or unavailable hostnames may only match by IP. DNS on ports 53 and 853 keeps its VPN route instead of taking a country bypass. Default DNS adds no DNS configuration and leaves router DNS unchanged.'),
+			el('p', 'nv-field-note', 'Domain rules use the hostname visible to sing-box. Encrypted or unavailable hostnames may only match by IP. DNS on ports 53 and 853 keeps its VPN route instead of taking a country bypass.'),
 			el('div', 'nv-routing-updates', [updateRouting, routingUpdated]),
 		]));
 		function customField(input, label, note) {
@@ -552,9 +583,9 @@ return view.extend({
 			el('p', '', 'An independent English LuCI interface for sing-box on OpenWrt. Manage subscriptions, choose a server and DNS provider, and test connections.'),
 			el('h4', '', 'Subscriptions & protocols'),
 			el('p', '', 'VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC · AnyTLS'),
-			el('p', '', 'Supports HTTP/HTTPS links, sing-box JSON and V2Ray link/Base64 subscriptions. New subscriptions are updated automatically. Saved subscriptions become active only when you select them and apply the connection.'),
+			el('p', '', 'Supports HTTP/HTTPS subscription URLs, Sing-box app import links, sing-box JSON and V2Ray link/Base64 subscriptions. New subscriptions are updated automatically. Saved subscriptions become active only when you select them and apply the connection.'),
 			el('h4', '', 'DNS & connection'),
-			el('p', '', 'Choose Default DNS, Cloudflare, Google, OpenDNS or Custom DNS. Default DNS adds no DNS configuration, does not import subscription DNS settings, and leaves router DNS unchanged. Local networks stay accessible. Disconnecting restores normal routing; this is not a kill switch.'),
+			el('p', '', 'System DNS follows the subscription DNS settings when provided and uses the router DNS otherwise. Local networks stay accessible. Disconnecting restores normal routing.'),
 			el('h4', '', 'Country routing'),
 			el('p', '', 'Match either the selected IP list or domain list to connect directly; other public traffic follows the selected VPN. Sources: Chocolate4U for Iran, Loyalsoldier for China (maintained direct domain list), and runetfreedom for Russia (geographic RU IPs and category-ru domains, not the blocked-sites list). DNS traffic on ports 53 and 853 is excluded from country bypasses. Lists update only when requested.'),
 			el('p', '', [externalLink('https://github.com/Chocolate4U/Iran-sing-box-rules', 'Chocolate4U'), ' · ', externalLink('https://github.com/Loyalsoldier/v2ray-rules-dat', 'Loyalsoldier'), ' · ', externalLink('https://github.com/runetfreedom/russia-v2ray-rules-dat', 'runetfreedom')]),

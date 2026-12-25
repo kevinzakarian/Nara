@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import time
 
-from subscription import NavaError, build_config
+from subscription import SYSTEM_BOOTSTRAP_DNS_MODES, NavaError, build_config
+from resolver import getaddrinfo
 
 TARGETS = {
     'apple': ('Apple', 'https://www.apple.com/'),
@@ -77,10 +78,13 @@ def wan_interface():
     raise NavaError('No active WAN interface was found. Check the router Internet connection and retry.')
 
 
-def endpoint(host, port):
+def endpoint(host, port, ipv6=True):
     # Resolve first: numeric ping destinations cannot inject command options.
     try:
-        return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+        records = getaddrinfo(host, port, family=socket.AF_UNSPEC if ipv6 else socket.AF_INET,
+                              type=socket.SOCK_STREAM)
+        # Match the connection bootstrap: prefer IPv4 on dual-stack routers.
+        return min(records, key=lambda row: row[0] != socket.AF_INET)
     except OSError:
         return None
 
@@ -119,9 +123,20 @@ def tcping(address, interface, protocol):
 
 def isolated_config(cache, node_id, config, port, interface):
     from manager import prepare_dns_bootstrap
-    result = build_config(cache['nodes'], node_id, config['ipv6'], config.get('dns_mode', 'default'),
-                          config.get('custom_dns', ''), cache.get('dns'), cache.get('dns_context'))
-    if config.get('dns_mode', 'default') != 'default':
+    node = next((node for node in cache['nodes'] if node.get('id') == node_id), None)
+    if node is None:
+        raise NavaError('The server selected for testing is no longer available.')
+    dns_mode = config.get('dns_mode', 'system')
+    dns, context = cache.get('dns'), cache.get('dns_context')
+    nodes = [node]
+    if dns_mode in SYSTEM_BOOTSTRAP_DNS_MODES and dns:
+        # An isolated probe needs only the selected node and any siblings
+        # explicitly referenced by the provider's retained DNS outbounds.
+        required = {tag for item in (context or {}).get('outbounds', []) for tag in item.get('outbounds', [])}
+        required.update(server.get('detour') for server in dns.get('servers', []) if isinstance(server.get('detour'), str))
+        nodes.extend(sibling for sibling in cache['nodes'] if sibling['id'] != node_id and sibling['id'] in required)
+    result = build_config(nodes, node_id, config['ipv6'], dns_mode, config.get('custom_dns', ''), dns, context)
+    if dns_mode not in SYSTEM_BOOTSTRAP_DNS_MODES:
         result = prepare_dns_bootstrap(result)
     result['inbounds'] = [{'type': 'mixed', 'tag': 'health-in', 'listen': '127.0.0.1', 'listen_port': port}]
     result['outbounds'][0].update(outbounds=[node_id], default=node_id)
@@ -178,7 +193,7 @@ def url_test(cache, node, config, target, interface):
 
 def test_node(cache, node, config, target, interface):
     outbound = node['outbound']
-    address = endpoint(outbound.get('server'), outbound.get('server_port', 443))
+    address = endpoint(outbound.get('server'), outbound.get('server_port', 443), config.get('ipv6', True))
     return {'name': node['name'], 'ping': ping(address, interface),
             'tcping': tcping(address, interface, outbound['type']),
             'url_test': url_test(cache, node, config, target, interface)}
@@ -201,7 +216,7 @@ def aggregate(results, metric):
 
 def test_all(config):
     import manager as m
-    target = config.pop('test_target', 'google')
+    target = config.get('test_target', 'google')
     interface = wan_interface()
     results = m.read_json(m.DATA / 'tests.json', {})
     results.update(target=target)
@@ -211,7 +226,8 @@ def test_all(config):
         cache = m.active_cache(scoped)
         source_hash = hashlib.sha256(item['url'].encode()).hexdigest()
         try:
-            if not cache.get('nodes') or cache.get('source_hash') != source_hash:
+            if (not cache.get('nodes') or cache.get('source_hash') != source_hash
+                    or m.cached_subscription_dns_needs_update(scoped, cache)):
                 cache = m.fetch_subscription(scoped)
                 m.save_cache(scoped, cache)
             nodes = cache['nodes']

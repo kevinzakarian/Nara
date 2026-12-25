@@ -1,4 +1,4 @@
-"""Default has no DNS side effects; stopping restores only Nava resources."""
+"""Preserve the subscription's DNS and clean up Nava-owned resources."""
 import copy
 import json
 from pathlib import Path
@@ -26,17 +26,16 @@ def profile():
 
 
 class DefaultDNSTests(unittest.TestCase):
-    def test_reported_json_is_not_rewritten_or_connected_to_a_new_dns_path(self):
+    def test_default_enables_the_subscription_dns_without_rewriting_it(self):
         source, original = profile(), profile()
         nodes, _, dns, context = parse_subscription_bundle(json.dumps(source), include_context=True)
         config = build_config(nodes, subscription_dns=dns, subscription_context=context)
-        self.assertNotIn('dns', config)
-        self.assertNotIn('default_domain_resolver', config['route'])
+        self.assertEqual(config['dns'], original['dns'])
+        self.assertEqual(config['route']['default_domain_resolver'], 'bootstrap-local')
         self.assertTrue(config['inbounds'][0]['auto_route'])
         self.assertTrue(config['inbounds'][0]['auto_redirect'])
-        self.assertEqual(config['inbounds'][0]['dns_mode'], 'disabled')
-        self.assertFalse(any(item.get('tag') == 'nava-dns-in' for item in config['inbounds']))
-        self.assertFalse(any(rule.get('action') == 'hijack-dns' or 'port' in rule for rule in config['route']['rules']))
+        self.assertTrue(any(item.get('tag') == 'nava-dns-in' for item in config['inbounds']))
+        self.assertIn({'port': 53, 'action': 'hijack-dns'}, config['route']['rules'])
         self.assertEqual(source, original)
         self.assertEqual(dns, original['dns'])
 
@@ -46,13 +45,14 @@ class DefaultDNSTests(unittest.TestCase):
         # not run Nava's hostname pinning helper on that untouched JSON.
         source['dns']['servers'].append({'type': 'https', 'tag': 'bootstrap', 'server': 'dns.provider.test', 'domain_resolver': 'bootstrap-local'})
         nodes, _, dns, context = parse_subscription_bundle(json.dumps(source), include_context=True)
-        with tempfile.TemporaryDirectory() as directory, patch.object(m, 'DATA', Path(directory)), patch.object(m, 'RUN', Path(directory)), patch.object(m, 'running', return_value=False), patch.object(m, 'service') as service, patch.object(m, 'check_config'), patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), patch.object(m, 'probe', return_value=True), patch.object(m.socket, 'getaddrinfo', return_value=[(2, 1, 6, '', ('203.0.113.8', 443))]) as lookup:
+        with tempfile.TemporaryDirectory() as directory, patch.object(m, 'DATA', Path(directory)), patch.object(m, 'RUN', Path(directory)), patch.object(m, 'running', return_value=False), patch.object(m, 'service') as service, patch.object(m, 'check_config'), patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), patch.object(m, 'probe', return_value=True), patch.object(m, 'getaddrinfo', return_value=[(2, 1, 6, '', ('203.0.113.8', 443))]) as lookup:
             m.activate(m.DEFAULTS, {'nodes': nodes, 'dns': dns, 'dns_context': context})
-            self.assertNotIn('dns', m.read_json(m.DATA / 'config.json'))
             lookup.assert_called_once()
             self.assertEqual(lookup.call_args.args[0], 'proxy.nara.test')
             runtime = m.read_json(m.DATA / 'config.json')
-            self.assertNotIn('default_domain_resolver', runtime['route'])
+            self.assertEqual(runtime['dns'], dns)
+            self.assertEqual(runtime['route']['default_domain_resolver'], 'bootstrap-local')
+            self.assertEqual(next(outbound['server'] for outbound in runtime['outbounds'] if outbound['tag'] == nodes[0]['id']), '203.0.113.8')
             self.assertEqual([call.args[0] for call in service.call_args_list], ['stop', 'start', 'disable'])
 
 
@@ -177,10 +177,11 @@ class NetworkCleanupTests(unittest.TestCase):
         self.assertEqual(m.read_json(net.RUN / 'network-status.json')['state'], 'off')
 
     def test_managed_core_pid_detection_does_not_include_checks_or_other_services(self):
-        for pid, words in [(17, [net.CORE, 'run', '-c', str(net.CONFIG)]), (18, ['/usr/bin/sing-box', 'run', '-c', '/etc/other.json']), (19, [net.CORE, 'check', '-c', str(net.CONFIG)])]:
+        for pid, words in [(17, [net.CORE, 'run', '-c', str(net.CONFIG)]), (18, ['/usr/bin/sing-box', 'run', '-c', '/etc/other.json']),
+                           (19, [net.CORE, 'check', '-c', str(net.CONFIG)]), (20, [net.CORE, 'run', '-c', str(net.RUN / 'sing-box-local.json')])]:
             folder = net.PROC / str(pid); folder.mkdir()
             (folder / 'cmdline').write_bytes(b'\0'.join(word.encode() for word in words) + b'\0')
-        self.assertEqual(net.core_pids(), [17])
+        self.assertEqual(sorted(net.core_pids()), [17, 20])
         self.assertEqual(net.core_pids(other=True), [18])
 
     def test_init_hooks_defer_dns_restore_until_after_core_and_network_stop(self):

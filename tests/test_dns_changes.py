@@ -58,20 +58,25 @@ class DNSChangeTests(unittest.TestCase):
     def test_repeated_activation_does_not_mutate_subscription_dns_or_credentials(self):
         before = copy.deepcopy(self.cache)
         with patch.object(m, 'running', return_value=True), patch.object(m, 'service'), patch.object(m, 'check_config'), patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), patch.object(m, 'probe', return_value=True):
-            for mode in ['custom', 'cloudflare', 'default', 'google', 'custom', 'opendns', 'default'] * 3:
+            for mode in ['custom', 'cloudflare', 'default', 'google', 'custom', 'opendns', 'system', 'default'] * 3:
                 config = {**self.config, 'dns_mode': mode, 'custom_dns': '94.140.14.14'}
                 m.activate(config, self.cache)
                 generated = m.read_json(self.data / 'config.json')
-                if mode == 'default':
-                    self.assertNotIn('dns', generated)
-                    self.assertFalse(any(x.get('tag') == 'nava-dns-in' for x in generated['inbounds']))
-                else:
-                    self.assertTrue(any(x.get('tag') == 'nava-dns-in' for x in generated['inbounds']))
-                    if mode == 'custom':
-                        final = generated['dns']['final']
-                        self.assertEqual(next(x['server'] for x in generated['dns']['servers'] if x['tag'] == final), '94.140.14.14')
+                self.assertTrue(any(x.get('tag') == 'nava-dns-in' for x in generated['inbounds']))
+                if mode in ('system', 'default'):
+                    self.assertEqual(generated['dns'], self.cache['dns'])
+                elif mode == 'custom':
+                    final = generated['dns']['final']
+                    self.assertEqual(next(x['server'] for x in generated['dns']['servers'] if x['tag'] == final), '94.140.14.14')
                 self.assertEqual(self.cache, before)
-                self.assertEqual(m.settings()['dns_mode'], mode)
+                self.assertEqual(m.settings()['dns_mode'], 'system' if mode == 'default' else mode)
+
+    def test_legacy_dns_selection_is_normalized_on_read_and_in_requests(self):
+        m.atomic_json(self.data / 'settings.json', {**self.config, 'dns_mode': 'default'})
+        self.assertEqual(m.settings()['dns_mode'], 'system')
+        config = m.validate_settings({'action': 'connect', 'dns_mode': 'default'})
+        self.assertEqual(config['dns_mode'], 'system')
+        self.assertEqual(m.connection_config(config, self.cache)['dns'], self.cache['dns'])
 
     def test_dns_validation_errors_are_specific_and_do_not_expose_tags_or_passwords(self):
         result = subprocess.CompletedProcess([], 1, '', 'initialize dns router: dns rule[3]: rule-set not found: PRIVATE-TAG fixture-password')
@@ -99,7 +104,7 @@ class DNSChangeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('SING_BOX_TEST_BINARY'), 'Official core not provided')
     def test_dns_change_sequence_with_official_core(self):
-        for mode in ('default', 'custom', 'google', 'custom', 'cloudflare', 'default'):
+        for mode in ('system', 'custom', 'google', 'custom', 'cloudflare', 'opendns', 'system'):
             generated = m.build_config(self.cache['nodes'], dns_mode=mode, custom_dns='94.140.14.14', subscription_dns=self.cache['dns'], subscription_context=self.cache['dns_context'])
             if sys.platform == 'darwin':
                 generated['inbounds'][0]['auto_redirect'] = False

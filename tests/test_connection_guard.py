@@ -59,18 +59,46 @@ class ConnectionGuardTests(unittest.TestCase):
         self.assertFalse((self.data / 'subscription.json').exists())
         self.assertFalse((self.data / 'config.new.json').exists())
 
-    def test_failed_reconnect_restores_previous_config_and_health(self):
-        old = {'old': True}; health = {'ok': True, 'checked': 10}
-        m.atomic_json(self.data / 'config.json', old); m.atomic_json(self.run / 'health.json', health)
-        def failed():
-            m.atomic_json(self.run / 'health.json', {'proxy_ok': True, 'tunnel_ok': False})
-            return False
-        with patch.object(m, 'running', return_value=True), patch.object(m, 'check_config'), patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), patch.object(m, 'probe', side_effect=failed), patch.object(m, 'service') as service:
-            with self.assertRaisesRegex(NavaError, 'router tunnel failed.*previous connection'):
-                m.activate(m.DEFAULTS, self.cache)
-        self.assertEqual([x.args[0] for x in service.call_args_list], ['stop', 'start', 'stop', 'start'])
-        self.assertEqual(m.read_json(self.data / 'config.json'), old)
-        self.assertEqual(m.read_json(self.run / 'health.json'), health)
+    def test_failed_reconnect_restores_previous_config_and_rechecks_health(self):
+        old = {'old': True}
+        previous_health = {'ok': True, 'checked': 10}
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                m.atomic_json(self.data / 'config.json', old)
+                m.atomic_json(self.run / 'health.json', previous_health)
+                verified_previous_config = []
+                health_existed_before_probe = []
+
+                def probe():
+                    health_existed_before_probe.append((self.run / 'health.json').exists())
+                    restored = m.read_json(self.data / 'config.json') == old
+                    verified_previous_config.append(restored)
+                    healthy = restored and recovered
+                    m.atomic_json(self.run / 'health.json', {
+                        'ok': healthy, 'proxy_ok': True, 'tunnel_ok': healthy, 'checked': 20,
+                    })
+                    return healthy
+
+                message = ('router tunnel failed.*previous connection has been restored and verified'
+                           if recovered else 'router tunnel failed.*Automatic recovery could not be verified')
+                with patch.object(m, 'running', return_value=True), patch.object(m, 'check_config'), \
+                        patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), \
+                        patch.object(m, 'probe', side_effect=probe) as checked, patch.object(m, 'service') as service:
+                    with self.assertRaisesRegex(NavaError, message):
+                        m.activate(m.DEFAULTS, self.cache)
+
+                self.assertEqual(checked.call_count, 2)
+                self.assertEqual(verified_previous_config, [False, True])
+                self.assertEqual(health_existed_before_probe, [False, False])
+                calls = ['stop', 'start', 'stop', 'start']
+                self.assertEqual([call.args[0] for call in service.call_args_list], calls if recovered else calls + ['stop'])
+                self.assertEqual(m.read_json(self.data / 'config.json'), old)
+                if recovered:
+                    health = m.read_json(self.run / 'health.json')
+                    self.assertTrue(health['ok'])
+                    self.assertEqual(health['checked'], 20)
+                else:
+                    self.assertFalse((self.run / 'health.json').exists())
 
     def test_success_commits_only_after_both_paths_are_verified(self):
         with patch.object(m, 'running', return_value=False), patch.object(m, 'check_config'), patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), patch.object(m, 'service'), patch.object(m, 'probe', return_value=True) as probe:
@@ -90,7 +118,8 @@ class ConnectionGuardTests(unittest.TestCase):
         self.assertFalse(health['tunnel_ok'])
 
     def test_ipv6_fallback_preserves_default_dns_and_records_actual_preference(self):
-        dns = {'servers': [{'type': 'local', 'tag': 'original'}], 'final': 'original'}
+        dns = {'servers': [{'type': 'tcp', 'tag': 'original', 'server': '198.18.0.1', 'detour': 'proxy'}],
+               'final': 'original', 'strategy': 'prefer_ipv4'}
         cache = {**self.cache, 'dns': dns}
         config = {**m.DEFAULTS, 'ipv6': True}
         calls = 0
@@ -103,12 +132,12 @@ class ConnectionGuardTests(unittest.TestCase):
             self.assertTrue(m.activate(config, cache))
         self.assertEqual([x.args[0] for x in service.call_args_list], ['stop', 'start', 'stop', 'start', 'disable'])
         saved = m.read_json(self.data / 'config.json')
-        self.assertNotIn('dns', saved)
+        self.assertEqual(saved['dns'], dns)
         self.assertEqual(cache['dns'], dns)
         self.assertIn({'ip_version': 6, 'action': 'reject'}, saved['route']['rules'])
         self.assertFalse(m.settings()['ipv6'])
         self.assertTrue(config['ipv6'])
-        self.assertFalse(any(x.get('tag') == 'nava-dns-in' for x in saved['inbounds']))
+        self.assertTrue(any(x.get('tag') == 'nava-dns-in' for x in saved['inbounds']))
 
     def test_failed_ipv4_retry_does_not_commit_a_changed_preference(self):
         old = {'old': True}; m.atomic_json(self.data / 'config.json', old)

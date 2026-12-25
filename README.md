@@ -4,7 +4,7 @@
 
 An English LuCI application for managing sing-box subscriptions, connecting your router and LAN devices through a TUN, and choosing which destinations use a direct connection.
 
-Created by **Kevin Zakarian**. Current application version: **1.0.0-30**.
+Created by **Kevin Zakarian**. Current application version: **1.0.0-35**.
 
 ![NARA Connection — full desktop page](screenshots/nara-connection-desktop.jpg)
 
@@ -16,7 +16,7 @@ Created by **Kevin Zakarian**. Current application version: **1.0.0-30**.
 - Import sing-box JSON or V2Ray URI/Base64 subscriptions: VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC and AnyTLS.
 - Select a server manually or use automatic URL testing.
 - Download the latest stable official sing-box core for the router's architecture and verify its release SHA-256 digest. The core is not bundled.
-- Choose Default DNS, Cloudflare, Google, OpenDNS or Custom DNS.
+- Choose System DNS, Cloudflare, Google, OpenDNS or Custom DNS.
 - Route country IPs and domains directly using independent Iran, China or Russia lists.
 - Save custom Direct and VPN exceptions, one IP/CIDR or domain per line.
 - Update and test subscriptions individually or in bulk, with Ping, TCPing and HTTPS URL Test results.
@@ -33,18 +33,18 @@ Initial installation and updates need ordinary Internet access to OpenWrt packag
 
 ## Install
 
-Download the IPK and checksum from [Release 1.0.0-30](https://github.com/kevinzakarian/Nara/releases/tag/v1.0.0-30), or build the package locally as described below.
+Download the IPK and checksum from [Release 1.0.0-35](https://github.com/kevinzakarian/Nara/releases/tag/v1.0.0-35), or build the package locally as described below.
 
-In LuCI, open **System → Software**, update package lists and upload `luci-app-nava_1.0.0-30_all.ipk`. Alternatively, copy it from your computer to your router. This example uses `192.168.50.1`; substitute your router's address if different:
+In LuCI, open **System → Software**, update package lists and upload `luci-app-nava_1.0.0-35_all.ipk`. Alternatively, copy it from your computer to your router. This example uses `192.168.50.1`; substitute your router's address if different:
 
 ```sh
-scp -O dist/luci-app-nava_1.0.0-30_all.ipk root@192.168.50.1:/tmp/
-ssh root@192.168.50.1 'opkg update && opkg install /tmp/luci-app-nava_1.0.0-30_all.ipk'
+scp -O dist/luci-app-nava_1.0.0-35_all.ipk root@192.168.50.1:/tmp/
+ssh root@192.168.50.1 'opkg update && opkg install /tmp/luci-app-nava_1.0.0-35_all.ipk'
 ```
 
 Reload LuCI and open **Services → NARA**. Package/service names remain `luci-app-nava` and `nava` for upgrade compatibility.
 
-1. Open **Subscriptions → New subscription**, enter a name and URL, then save.
+1. Open **Subscriptions → New subscription**, enter a name and an HTTP/HTTPS subscription URL or `sing-box://import-remote-profile?url=…` app import link, then save.
 2. In **Connection**, select the subscription and **Server | Inbound**.
 3. Select a DNS option and click **Apply & reconnect**. The first connection also installs the core.
 4. Use the power button to disconnect. **Update** and **Update all subscriptions** refresh server lists; reconnect to apply changes to the running connection.
@@ -55,11 +55,13 @@ For Persian instructions, see [INSTALL.fa.md](INSTALL.fa.md).
 
 ## DNS behavior
 
-**Default DNS** generates no sing-box DNS section, resolver, listener or DNS hijack rule. It does not import subscription DNS settings or change WAN/dnsmasq upstream settings. Automatic TUN DNS hijacking is disabled in this mode; the TUN itself remains active.
+**System DNS** uses the DNS servers and rules defined in the active subscription's sing-box JSON. For NARA Panel profiles, that is the resolver policy configured by the panel administrator. Profiles that combine remote DNS with a `local` resolver reach OpenWrt's original upstreams through a separate loopback DNS listener. Subscriptions without DNS servers, including URI lists, use the router's DNS.
 
-Other options configure the chosen resolver through the proxy and temporarily forward router DNS to NARA while connected. **Custom DNS** accepts comma-separated IPs, hostnames, or `udp://`, `tcp://`, `tls://`, `https://` and `quic://` URLs. Examples: `9.9.9.9` and `94.140.14.14`. No Cloudflare resolver is added automatically. Disconnecting restores previous forwarding settings.
+When a DNS rule matches the exact source networks of the subscription's TUN, NARA applies that rule to DNS received through its router TUN and its dnsmasq listener. This lets those requests reach the subscription's intended resolver even when OpenWrt uses different addresses or forwards from loopback.
 
-VPN hostname endpoints are resolved before switching connections to avoid a bootstrap loop. This can require the router's existing resolver. A browser's own encrypted DNS can affect DNS leak-test results. Resolver identity alone does not prove how website traffic is routed.
+Cloudflare, Google, OpenDNS and **Custom DNS** use the selected resolver through the proxy. When the subscription or an override provides a resolver, NARA temporarily forwards router DNS to its local listener while connected. Disconnecting restores the previous forwarding settings. **Custom DNS** accepts comma-separated IPs, hostnames, or `udp://`, `tcp://`, `tls://`, `https://` and `quic://` URLs such as `9.9.9.9` and `https://dns.quad9.net/dns-query`.
+
+VPN hostnames are resolved before switching connections to avoid a bootstrap loop. In System DNS, if the system lookup fails, NARA can ask a numeric public TCP or UDP DNS server listed in the subscription over WAN for the VPN hostname. The active connection continues using the subscription's DNS policy for regular queries. A browser's own encrypted DNS can affect DNS leak-test results.
 
 ## Routing
 
@@ -100,6 +102,8 @@ Rows summarize the best result and successful-node count. The best result for ea
 
 Native JSON supports SOCKS and HTTP leaf outbounds in addition to the protocols above. Selectors and automatic groups are rebuilt locally. Supported transports depend on the protocol and include TCP, WebSocket, gRPC, HTTP/2 and HTTPUpgrade.
 
+NARA Panel subscriptions support both the Sing-box app import link and the direct JSON URL. App links are unwrapped and saved as their validated HTTP/HTTPS URL, so both formats share duplicate detection. Native Hysteria2 BBR/Chrome fingerprint options and TUIC UDP-over-stream options are preserved. NARA builds the router's TUN and traffic routing locally.
+
 Clash YAML, SIP008, legacy VMess URI variants, XHTTP/KCP, executable Shadowsocks plugins, WireGuard endpoints, chained native outbounds and configurations requiring external local files are not supported. Provider DNS/routing rules are not imported as a complete configuration. Unsupported entries produce warnings; valid credentials and a working remote server are still required.
 
 Public IPv6 is blocked while IPv6 traffic is disabled; local networks remain accessible. Verification runs during activation and does not guarantee continuous Internet availability or cover every LAN client.
@@ -113,7 +117,7 @@ python3 scripts/build.py
 python3 -m unittest discover -s tests
 ```
 
-Output: `dist/luci-app-nava_1.0.0-30_all.ipk` and `dist/SHA256SUMS`. Verify before installing:
+Output: `dist/luci-app-nava_1.0.0-35_all.ipk` and `dist/SHA256SUMS`. Verify before installing:
 
 ```sh
 cd dist
