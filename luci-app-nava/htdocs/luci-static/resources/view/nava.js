@@ -58,7 +58,7 @@ return view.extend({
 		function notify(message, error) { ui.addNotification(null, el('p', '', message), error ? 'error' : 'info'); }
 		var root = el('div', 'nava');
 		root.setAttribute('dir', 'ltr');
-		var style = E('link', { rel: 'stylesheet', href: L.resource('nava/nava.css') + '?v=1.0.0-35' });
+		var style = E('link', { rel: 'stylesheet', href: L.resource('nava/nava.css') + '?v=1.0.0-36' });
 		var badge = el('span', 'nv-badge', 'Checking status');
 		var statusTitle = el('h2', '', 'Ready when you are');
 		var statusDescription = el('p', 'nv-muted', 'Add your subscription to get started.');
@@ -80,15 +80,15 @@ return view.extend({
 		var autoStart = E('input', { type: 'checkbox', id: 'nv-autostart' });
 		var ipv6 = E('input', { type: 'checkbox', id: 'nv-ipv6' });
 		var dnsSelect = E('select', { id: 'nv-dns', 'aria-label': 'DNS provider' }, [
-			E('option', { value: 'system' }, 'System DNS'),
+			E('option', { value: 'system' }, 'Default DNS'),
 			E('option', { value: 'cloudflare' }, 'Cloudflare · 1.1.1.1'),
 			E('option', { value: 'google' }, 'Google · 8.8.8.8'),
 			E('option', { value: 'opendns' }, 'OpenDNS · 208.67.220.220'),
 			E('option', { value: 'custom' }, 'Custom DNS')
 		]);
 		var customDns = E('input', { type: 'text', id: 'nv-custom-dns', placeholder: '9.9.9.9 or https://dns.quad9.net/dns-query', autocomplete: 'off', 'aria-label': 'Custom DNS servers' });
-		var systemDnsNote = 'Use the DNS settings provided by the subscription. If it defines no DNS servers, use the router DNS.';
-		var dnsNote = el('p', 'nv-field-note', systemDnsNote);
+		var defaultDnsNote = 'Use the DNS settings provided by the subscription. If it defines no DNS servers, use the router DNS.';
+		var dnsNote = el('p', 'nv-field-note', defaultDnsNote);
 		var refreshed = el('small', 'nv-last-updated', 'Last updated: Never');
 		var warnings = el('div', 'nv-warnings');
 		var reconnect = E('button', { type: 'button', id: 'nv-reconnect', 'class': 'nv-button nv-primary' }, 'Apply & reconnect');
@@ -310,7 +310,7 @@ return view.extend({
 			urlTarget.disabled = !!busy || !writable;
 			customDns.hidden = dnsSelect.value !== 'custom';
 			dnsNote.textContent = dnsSelect.value === 'custom' ? 'Use IP addresses, hostnames or DNS URLs separated by commas. Router DNS is forwarded to your chosen resolver while connected. Apply & reconnect to use changes.' :
-				dnsSelect.value === 'system' ? systemDnsNote :
+				dnsSelect.value === 'system' ? defaultDnsNote :
 				'The selected provider is reached through the proxy tunnel.';
 			var job = state.job || {};
 			text(progress, pending ? (savingSkin ? 'Saving skin…' : savingRouting ? 'Saving routing settings…' : updatingRouting ? 'Updating routing lists…' : 'Preparing…') : job.message || '');
@@ -339,7 +339,8 @@ return view.extend({
 						var remove = actionIcon('remove', 'Remove ' + item.name);
 						remove.disabled = !!busy || !writable;
 						remove.addEventListener('click', function() {
-							if (window.confirm('Remove this subscription from NARA?')) act('delete_subscription', { subscriptionId: item.id, subscriptionName: item.name });
+							var message = item.active ? 'Remove this subscription and turn off its tunnel and start on boot?' : 'Remove this subscription from NARA?';
+							if (window.confirm(message)) act('delete_subscription', { subscriptionId: item.id });
 						});
 						var protocols = { vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan', shadowsocks: 'Shadowsocks', hysteria2: 'Hysteria2', tuic: 'TUIC', anytls: 'AnyTLS', hysteria: 'Hysteria' };
 						var types = Array.from(new Set((item.nodes || []).map(function(node) { return protocols[node.type] || node.type; }))).join(' · ');
@@ -585,7 +586,7 @@ return view.extend({
 			el('p', '', 'VLESS · VMess · Trojan · Shadowsocks · Hysteria2 · TUIC · AnyTLS'),
 			el('p', '', 'Supports HTTP/HTTPS subscription URLs, Sing-box app import links, sing-box JSON and V2Ray link/Base64 subscriptions. New subscriptions are updated automatically. Saved subscriptions become active only when you select them and apply the connection.'),
 			el('h4', '', 'DNS & connection'),
-			el('p', '', 'System DNS follows the subscription DNS settings when provided and uses the router DNS otherwise. Local networks stay accessible. Disconnecting restores normal routing.'),
+			el('p', '', 'Default DNS follows the subscription DNS settings when provided and uses the router DNS otherwise. Local networks stay accessible. Disconnecting restores normal routing.'),
 			el('h4', '', 'Country routing'),
 			el('p', '', 'Match either the selected IP list or domain list to connect directly; other public traffic follows the selected VPN. Sources: Chocolate4U for Iran, Loyalsoldier for China (maintained direct domain list), and runetfreedom for Russia (geographic RU IPs and category-ru domains, not the blocked-sites list). DNS traffic on ports 53 and 853 is excluded from country bypasses. Lists update only when requested.'),
 			el('p', '', [externalLink('https://github.com/Chocolate4U/Iran-sing-box-rules', 'Chocolate4U'), ' · ', externalLink('https://github.com/Loyalsoldier/v2ray-rules-dat', 'Loyalsoldier'), ' · ', externalLink('https://github.com/runetfreedom/russia-v2ray-rules-dat', 'runetfreedom')]),

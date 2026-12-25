@@ -10,7 +10,7 @@ if ! command -v opkg >/dev/null 2>&1; then
 	exit 1
 fi
 if [ "$#" != 1 ] || [ ! -f "$1" ]; then
-	echo "Usage: sh install.sh /tmp/luci-app-nava_1.0.0-35_all.ipk" >&2
+	echo "Usage: sh install.sh /tmp/luci-app-nava_1.0.0-36_all.ipk" >&2
 	exit 1
 fi
 

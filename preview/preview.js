@@ -2,7 +2,7 @@
 (async function() {
   const base = '/luci-app-nava/htdocs/luci-static/resources/';
   const state = {
-    ok: true, app_version: '1.0.0-35', test_target: 'google', running: false, busy: false, core: {}, has_subscription: false,
+    ok: true, app_version: '1.0.0-36', test_target: 'google', running: false, busy: false, core: {}, has_subscription: false,
     routing: {available: {}},
     settings: { routing: {enabled: false, ip_source: 'ir', domain_source: 'ir'}, selected: 'auto', ipv6: true, autostart: false, active_subscription: '', dns_mode: 'system', custom_dns: '', skin: localStorage.getItem('nara-preview-skin') === 'orange' ? 'orange' : 'default' },
     subscriptions: [], nodes: [], job: {}, warnings: []
@@ -35,6 +35,7 @@
         state.subscriptions = state.subscriptions.filter(item => item.id !== subscriptionId);
         if (state.settings.active_subscription === subscriptionId) {
           state.settings.active_subscription = ''; state.settings.selected = 'auto';
+          state.settings.autostart = false; state.running = false; state.health = {};
         }
       }
       if (action === 'connect' || action === 'save') {

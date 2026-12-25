@@ -72,7 +72,7 @@ def external_option(key, allow_process=False):
     # sing-box uses Go's case-insensitive JSON field matching. Checking only
     # lowercase spellings allows Certificate_Path to bypass the file guard.
     key = key.lower()
-    return (key in {"path", "command", "detour", "certificate_provider", "acme", "data_directory"}
+    return (key in {"path", "command", "detour", "certificate_provider", "acme", "data_directory", "netns"}
             or key.endswith("_path") and not (allow_process and key in {"process_path", "process_path_regex"}))
 
 
@@ -312,6 +312,18 @@ def parse_subscription(content):
     return nodes, warnings
 
 
+def check_dns_options(value, error, *, allow_https_path=False):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if (external_option(key, allow_process=True) and key.lower() != "detour"
+                    and not (allow_https_path and key == "path" and isinstance(child, str))):
+                raise NavaError(error)
+            check_dns_options(child, error)
+    elif isinstance(value, list):
+        for child in value:
+            check_dns_options(child, error)
+
+
 def _subscription_dns(data):
     """Validate inline DNS without changing the provider's choices or rules."""
     if not isinstance(data, dict) or "dns" not in data:
@@ -321,17 +333,8 @@ def _subscription_dns(data):
         raise NavaError("Subscription DNS must be an object with a servers array.")
     if len(raw.get("servers", [])) > 32:
         raise NavaError("Subscription contains too many DNS servers.")
-    def check_inline(value, https_server=False):
-        if isinstance(value, dict):
-            for key, child in value.items():
-                if (external_option(key, allow_process=True) and key.lower() != "detour"
-                        and not (https_server and key == "path" and isinstance(child, str))):
-                    raise NavaError("Subscription DNS requires external files or services. Request an inline DNS configuration.")
-                check_inline(child)
-        elif isinstance(value, list):
-            for child in value:
-                check_inline(child)
-    check_inline({key: value for key, value in raw.items() if key != "servers"})
+    error = "Subscription DNS requires external files or services. Request an inline DNS configuration."
+    check_dns_options({key: value for key, value in raw.items() if key != "servers"}, error)
     for server in raw.get("servers", []):
         if not isinstance(server, dict):
             raise NavaError("Each subscription DNS server must be an object.")
@@ -339,7 +342,7 @@ def _subscription_dns(data):
         # case variant of "type" as a different server that reads a file.
         https_server = (server.get("type") in ("https", "http3", "h3")
                         and not any(key != "type" and key.lower() == "type" for key in server))
-        check_inline(server, https_server)
+        check_dns_options(server, error, allow_https_path=https_server)
     return copy.deepcopy(raw), []
 
 
@@ -471,15 +474,7 @@ def _subscription_dns_context(data, nodes):
         clients = {item["tag"]: item for item in client_values
                    if isinstance(item, dict) and isinstance(item.get("tag"), str)}
         needed_clients = {}
-        def check_files(value):
-            if isinstance(value, dict):
-                for key, child in value.items():
-                    if external_option(key, allow_process=True) and key.lower() != "detour":
-                        raise NavaError("Subscription DNS rule sets require external files or services. Choose a DNS override or request remote or inline rule sets.")
-                    check_files(child)
-            elif isinstance(value, list):
-                for child in value:
-                    check_files(child)
+        error = "Subscription DNS rule sets require external files or services. Choose a DNS override or request remote or inline rule sets."
         for definition in definitions:
             if not isinstance(definition, dict):
                 continue
@@ -489,7 +484,10 @@ def _subscription_dns_context(data, nodes):
             if not matched:
                 continue
             item = copy.deepcopy(definition)
-            check_files(item)
+            check_dns_options(item, error)
+            inspected = {"type", "url", "download_detour", "http_client"}
+            if any(key.lower() in inspected and key != key.lower() for key in item):
+                raise NavaError("Subscription DNS rule-set options must use their documented spelling.")
             if isinstance(item.get("tag"), list):
                 item["tag"] = matched
             retained.append(item)
@@ -517,7 +515,7 @@ def _subscription_dns_context(data, nodes):
                         raise NavaError("Subscription DNS references a missing HTTP client. Update the subscription or choose a DNS override.")
                     needed_clients[client] = copy.deepcopy(clients[client])
                     client = clients[client]
-                check_files(client)
+                check_dns_options(client, error)
                 if isinstance(client, dict) and isinstance(client.get("detour"), str) and client["detour"]:
                     retain(client["detour"])
         if required - found:
@@ -652,7 +650,7 @@ def _is_ip(value):
 def _dns_options(mode, custom_dns, subscription_dns, ipv6):
     if mode in SYSTEM_BOOTSTRAP_DNS_MODES:
         if subscription_dns and subscription_dns.get("servers"):
-            return copy.deepcopy(subscription_dns)
+            return _subscription_dns({"dns": subscription_dns})[0]
         return None
     presets = {
         "cloudflare": ("1.1.1.1", "cloudflare-dns.com"),
@@ -733,6 +731,8 @@ def build_config(nodes, selected="auto", ipv6=True, dns_mode="system", custom_dn
         context = subscription_context or {}
         if context.get("error"):
             raise NavaError(context["error"])
+        for key in ("rule_set", "http_clients"):
+            check_dns_options(context.get(key), "Subscription DNS depends on external files or services. Update the subscription or choose a DNS override.")
         adapt_tun_dns_rules(dns, context.get("tun_networks"))
         if "domain_resolver" in context:
             config["route"]["default_domain_resolver"] = copy.deepcopy(context["domain_resolver"])

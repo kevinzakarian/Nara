@@ -87,6 +87,15 @@ class SubscriptionSecurityTests(unittest.TestCase):
             with self.subTest(dns=dns), self.assertRaises(NavaError):
                 self.parse(dns=dns)
 
+    def test_dns_rejects_router_network_namespace_even_when_cached(self):
+        dns = {'servers': [{'type': 'tcp', 'tag': 'remote', 'server': '192.0.2.1', 'NetNS': 'fixture'}]}
+        with self.assertRaisesRegex(NavaError, 'external files or services'):
+            self.parse(dns=dns)
+        nodes, _, _, _ = self.parse()
+        with self.assertRaisesRegex(NavaError, 'external files or services'):
+            build_config(nodes, dns_mode='system', subscription_dns=dns)
+        self.assertEqual(build_config(nodes, dns_mode='opendns', subscription_dns=dns)['dns']['final'], 'remote-dns')
+
     def test_dns_dependency_chain_is_bounded(self):
         nodes = [self.node()]
         nodes[0]['tag'] = 'leaf'

@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'luci-app-nava/root/usr/lib/nava'))
 import manager as m
@@ -194,6 +194,36 @@ class ManagerTests(unittest.TestCase):
         m.execute('delete_subscription', m.validate_settings({'action': 'delete_subscription', 'subscription_id': first}))
         self.assertEqual(m.settings()['active_subscription'], '')
         self.assertEqual(m.settings()['subscriptions'][0]['id'], third)
+
+    def test_removing_active_subscription_disables_start_and_retires_config(self):
+        sid = self.add_saved_subscription('https://one.example/sub', 'One')
+        saved = m.settings()
+        m.atomic_json(m.DATA / 'settings.json', {**saved, 'active_subscription': sid, 'autostart': True})
+        m.atomic_json(m.DATA / 'config.json', {'outbounds': []})
+        config = m.validate_settings({'action': 'delete_subscription', 'subscription_id': sid})
+        with patch.object(m, 'running', return_value=True), patch.object(m, 'service') as service:
+            m.execute('delete_subscription', config)
+        self.assertEqual(service.call_args_list, [call('stop'), call('disable')])
+        self.assertFalse((m.DATA / 'config.json').exists())
+        self.assertFalse(m.settings()['autostart'])
+        self.assertFalse(m.settings()['subscriptions'])
+        self.assertFalse(m.active_cache({'active_subscription': sid}))
+
+    def test_failed_active_removal_keeps_previous_profile_and_configuration(self):
+        sid = self.add_saved_subscription('https://one.example/sub', 'One')
+        saved = m.settings()
+        m.atomic_json(m.DATA / 'settings.json', {**saved, 'active_subscription': sid, 'autostart': True})
+        config_path = m.DATA / 'config.json'
+        m.atomic_json(config_path, {'outbounds': []})
+        config = m.validate_settings({'action': 'delete_subscription', 'subscription_id': sid})
+        with patch.object(m, 'running', return_value=True), patch.object(m, 'service', side_effect=[NavaError('Stop failed'), None, None, None]), \
+             patch.object(m, 'wait_running'), patch.object(m, 'wait_dns'), patch.object(m, 'probe', return_value=True):
+            with self.assertRaisesRegex(NavaError, 'previous connection has been restored'):
+                m.execute('delete_subscription', config)
+        self.assertEqual(m.settings()['active_subscription'], sid)
+        self.assertTrue(m.settings()['autostart'])
+        self.assertTrue(m.active_cache({'active_subscription': sid}))
+        self.assertTrue(config_path.exists())
 
     def test_readding_original_url_after_edit_uses_distinct_id(self):
         first = self.add_saved_subscription('https://one.example/sub', 'One')

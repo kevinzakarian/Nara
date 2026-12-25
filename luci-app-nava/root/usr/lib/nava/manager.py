@@ -27,7 +27,7 @@ RUN = Path("/var/run/nava")
 CORE = Path("/usr/lib/nava/core/sing-box")
 SERVICE = "/etc/init.d/nava"
 RELEASE_API = "https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-APP_VERSION = "1.0.0-35"
+APP_VERSION = "1.0.0-36"
 TEST_URL = "https://www.gstatic.com/generate_204"
 DEFAULTS = {"subscription_url": "", "subscriptions": [], "active_subscription": "", "selected": "auto",
             "ipv6": True, "autostart": False, "dns_mode": "system", "custom_dns": "",
@@ -578,8 +578,9 @@ def fetch_subscription(config):
             "source_hash": hashlib.sha256(config["subscription_url"].encode()).hexdigest()}
 
 
-def active_cache(config):
-    raw = read_json(DATA / "subscription.json", {})
+def active_cache(config, raw=None):
+    if raw is None:
+        raw = read_json(DATA / "subscription.json", {})
     if isinstance(raw, dict) and isinstance(raw.get("entries"), dict):
         return raw["entries"].get(config.get("active_subscription"), {})
     # Read the cache written by revisions 1.0.0-1 through 1.0.0-3.
@@ -640,8 +641,13 @@ def subscription_details(params):
     return {"ok": True, "id": item["id"], "name": item["name"], "url": item["url"]}
 
 
-def subscription_tests(item, cache):
-    result = read_json(DATA / "tests.json", {}).get("entries", {}).get(item["id"], {})
+def subscription_tests(item, cache, entries=None):
+    if entries is None:
+        tests = read_json(DATA / "tests.json", {})
+        entries = tests.get("entries", {}) if isinstance(tests, dict) else {}
+    result = entries.get(item["id"], {}) if isinstance(entries, dict) else {}
+    if not isinstance(result, dict):
+        return {}
     if result.get("source_hash") != hashlib.sha256(item["url"].encode()).hexdigest():
         return {}
     if not result.get("error") and result.get("cache_updated") != cache.get("updated"):
@@ -940,6 +946,43 @@ def cached_subscription_dns_needs_update(config, cache):
             ("tun_networks" not in context and next(dns_source_rules(dns.get("rules")), None) is not None))
 
 
+def change_subscription(config, target_id):
+    previous = settings()
+    old_item = next(item for item in previous["subscriptions"] if item["id"] == target_id)
+    new_item = next((item for item in config["subscriptions"] if item["id"] == target_id), None)
+    removing_active = new_item is None and previous["active_subscription"] == target_id
+    was_running = removing_active and running()
+    settings_path, cache_path, runtime_path = (DATA / name for name in ("settings.json", "subscription.json", "config.json"))
+    snapshot = file_snapshot([settings_path, cache_path] + ([runtime_path] if removing_active else []))
+    manage_service = removing_active and (was_running or previous["autostart"])
+    try:
+        if was_running:
+            service("stop")
+        if manage_service:
+            service("disable")
+        if removing_active:
+            config["autostart"] = False
+            runtime_path.unlink(missing_ok=True)
+        if new_item is None or old_item["url"] != new_item["url"]:
+            raw_cache = read_json(cache_path, {})
+            if isinstance(raw_cache, dict) and isinstance(raw_cache.get("entries"), dict):
+                raw_cache["entries"].pop(target_id, None)
+                atomic_json(cache_path, raw_cache)
+            elif isinstance(raw_cache, dict) and raw_cache.get("source_hash") == hashlib.sha256(old_item["url"].encode()).hexdigest():
+                atomic_json(cache_path, {"entries": {}})
+        atomic_json(settings_path, config)
+    except Exception as error:
+        if manage_service:
+            recovered = recover_connection(lambda: restore_files(snapshot), was_running, previous)
+            raise transaction_error(error, was_running, recovered) from None
+        restore_files(snapshot)
+        raise
+    if removing_active:
+        (RUN / "health.json").unlink(missing_ok=True)
+        return "Subscription removed. NARA is disconnected and automatic start is off."
+    return "Subscription removed." if new_item is None else "Subscription saved. Reconnect to apply changes."
+
+
 def execute(action, config):
     if action == "save_routing":
         # Offline means settings only. Never stop/start/clean a service, load
@@ -988,33 +1031,16 @@ def execute(action, config):
         return test_all(config)
     if action in {"add_subscription", "edit_subscription", "update_subscription", "delete_subscription"}:
         target_id = config.pop("operation_subscription")
-        if action == "add_subscription":
-            item = next(item for item in config["subscriptions"] if item["id"] == target_id)
-            target = {**config, "active_subscription": target_id, "subscription_url": item["url"]}
-            # Download and parse before committing the new link. Failure leaves
-            # the existing library and active connection unchanged.
-            cache = fetch_subscription(target)
-            save_cache(target, cache)
-            atomic_json(DATA / "settings.json", config)
-            return "Subscription added and updated. %d servers loaded." % len(cache["nodes"])
-        if action == "update_subscription":
+        if action in {"add_subscription", "update_subscription"}:
             item = next(item for item in config["subscriptions"] if item["id"] == target_id)
             target = {**config, "active_subscription": target_id, "subscription_url": item["url"]}
             cache = fetch_subscription(target)
             save_cache(target, cache)
+            if action == "add_subscription":
+                atomic_json(DATA / "settings.json", config)
+                return "Subscription added and updated. %d servers loaded." % len(cache["nodes"])
             return "%d servers loaded. Reconnect to apply the updated subscription." % len(cache["nodes"])
-        old_item = next((item for item in settings()["subscriptions"] if item["id"] == target_id), None)
-        new_item = next((item for item in config["subscriptions"] if item["id"] == target_id), None)
-        if old_item and (new_item is None or old_item["url"] != new_item["url"]):
-            raw_cache = read_json(DATA / "subscription.json", {})
-            if isinstance(raw_cache, dict) and isinstance(raw_cache.get("entries"), dict):
-                raw_cache["entries"].pop(target_id, None)
-                atomic_json(DATA / "subscription.json", raw_cache)
-            elif isinstance(raw_cache, dict) and raw_cache.get("source_hash") == hashlib.sha256(old_item["url"].encode()).hexdigest():
-                atomic_json(DATA / "subscription.json", {"entries": {}})
-        atomic_json(DATA / "settings.json", config)
-        return {"add_subscription": "Subscription added.", "edit_subscription": "Subscription saved. Reconnect to apply changes.",
-                "delete_subscription": "Subscription removed."}[action]
+        return change_subscription(config, target_id)
     if action == "disconnect":
         service("stop")
         service("disable")
@@ -1075,39 +1101,39 @@ def busy():
 def status():
     from diagnostics import TARGETS
     config = settings()
-    cache = active_cache(config)
+    raw_cache = read_json(DATA / "subscription.json", {}) or {}
+    tests = read_json(DATA / "tests.json", {})
+    tests = tests if isinstance(tests, dict) else {}
+    entries = raw_cache.get("entries", {}) if isinstance(raw_cache, dict) else {}
+    if not isinstance(entries, dict):
+        entries = {}
     is_busy = busy()
     job = read_json(RUN / "job.json", {})
     if not is_busy and job.get("state") == "running":
         job = {**job, "state": "error", "message": "The operation was interrupted. Please retry."}
     is_running = running()
-    raw_cache = read_json(DATA / "subscription.json", {})
-    entries = raw_cache.get("entries", {}) if isinstance(raw_cache, dict) else {}
-    def cache_for(sid):
-        source = entries.get(sid, {}) if isinstance(entries, dict) else {}
-        if sid == config["active_subscription"] and not source:
-            source = cache
-        return source
-    def nodes_for(sid):
-        source = cache_for(sid)
+    def nodes_for(source):
         return [{"id": n["id"], "name": n["name"], "type": n["outbound"]["type"],
                  "insecure": bool(n["outbound"].get("tls", {}).get("insecure"))} for n in source.get("nodes", [])]
-    target = read_json(DATA / "tests.json", {}).get("target", "google")
-    return {"ok": True, "app_version": APP_VERSION, "test_target": target if target in TARGETS else "google", "running": is_running, "busy": is_busy, "job": job,
+    subscriptions = []
+    cache = active_cache(config, raw_cache)
+    for item in config["subscriptions"]:
+        active = item["id"] == config["active_subscription"]
+        source = cache if active else entries.get(item["id"], {})
+        subscriptions.append({"id": item["id"], "name": item["name"], "scheme": urlsplit(item["url"]).scheme,
+                              "display_url": _subscription_display_url(item["url"]), "nodes": nodes_for(source),
+                              "updated": source.get("updated"), "tests": subscription_tests(item, source, tests.get("entries", {})),
+                              "active": active})
+    target = tests.get("target", "google")
+    return {"ok": True, "app_version": APP_VERSION, "test_target": target if isinstance(target, str) and target in TARGETS else "google", "running": is_running, "busy": is_busy, "job": job,
             "health": read_json(RUN / "health.json", {}) if is_running else {},
             "dns_forwarding": read_json(RUN / "dns-status.json", {}) if is_running else {},
             "core": read_json(DATA / "core.json", {}) if CORE.exists() else {},
             "routing": routing.summary(read_json(DATA / "routing-state.json", {}), DATA),
             "settings": {k: config[k] for k in ("selected", "ipv6", "autostart", "active_subscription", "dns_mode", "custom_dns", "skin", "routing")},
-            "subscriptions": [{"id": item["id"], "name": item["name"], "scheme": urlsplit(item["url"]).scheme,
-                               "display_url": _subscription_display_url(item["url"]),
-                               "nodes": nodes_for(item["id"]),
-                               "updated": cache_for(item["id"]).get("updated"),
-                               "tests": subscription_tests(item, cache_for(item["id"])),
-                               "active": item["id"] == config["active_subscription"]} for item in config["subscriptions"]],
+            "subscriptions": subscriptions,
             "has_subscription": bool(config["subscriptions"]), "updated": cache.get("updated"),
-            "nodes": [{"id": n["id"], "name": n["name"], "type": n["outbound"]["type"],
-                       "insecure": bool(n["outbound"].get("tls", {}).get("insecure"))} for n in cache.get("nodes", [])],
+            "nodes": nodes_for(cache),
             "warnings": cache.get("warnings", []), "warning_count": cache.get("warning_count", 0)}
 
 

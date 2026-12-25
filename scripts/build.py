@@ -8,7 +8,7 @@ import tarfile
 
 BASE = Path(__file__).resolve().parents[1]
 NAME = "luci-app-nava"
-VERSION = "1.0.0-35"
+VERSION = "1.0.0-36"
 DEPENDENCIES = "luci-base, rpcd, python3, curl, ca-bundle, kmod-tun, kmod-nft-tproxy, kmod-nft-queue, ip-full, firewall4, conntrack"
 
 

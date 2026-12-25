@@ -134,7 +134,8 @@ def report():
         try:
             words = path.read_bytes().split(b'\0')
             if Path(words[0].decode()).name == 'sing-box' and b'run' in words:
-                if words[0] == b'/usr/lib/nava/core/sing-box' and b'/etc/nava/config.json' in words:
+                configs = {b'/etc/nava/config.json', b'/var/run/nava/sing-box-local.json'}
+                if words[0] == b'/usr/lib/nava/core/sing-box' and configs.intersection(words):
                     core_count += 1
                 else:
                     other_count += 1

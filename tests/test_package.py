@@ -62,6 +62,8 @@ class PackageTests(unittest.TestCase):
                     self.assertEqual(members['./' + name].mode, 0o755)
                 self.assertEqual(members['./etc/nava/settings.json'].mode, 0o600)
                 self.assertIn('./www/luci-static/resources/view/nava.js', members)
+                view = data.extractfile('./www/luci-static/resources/view/nava.js').read().decode()
+                self.assertIn("{ value: 'system' }, 'Default DNS'", view)
                 self.assertIn('./usr/share/rpcd/acl.d/luci-app-nava.json', members)
                 self.assertTrue(all(m.uid == m.gid == 0 for m in members.values()))
                 self.assertFalse(any('__pycache__' in name or name.endswith('.pyc') for name in members))
